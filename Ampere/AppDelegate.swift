@@ -12,61 +12,6 @@ import Darwin
 import AppIntents
 #endif
 
-// libproc functions we use for per-process energy attribution. These are part
-// of libSystem but the Swift import surface doesn't auto-expose them.
-private let RUSAGE_INFO_V4: Int32 = 4
-private let PROC_PIDPATHINFO_MAXSIZE: Int32 = 4096
-private let PROC_ALL_PIDS: UInt32 = 1
-
-@_silgen_name("proc_listpids")
-private func proc_listpids(_ type: UInt32, _ typeinfo: UInt32,
-                           _ buffer: UnsafeMutableRawPointer?, _ buffersize: Int32) -> Int32
-
-@_silgen_name("proc_pidpath")
-private func proc_pidpath(_ pid: Int32,
-                          _ buffer: UnsafeMutableRawPointer,
-                          _ buffersize: UInt32) -> Int32
-
-@_silgen_name("proc_pid_rusage")
-private func proc_pid_rusage(_ pid: Int32, _ flavor: Int32,
-                             _ buffer: UnsafeMutableRawPointer) -> Int32
-
-// rusage_info_v4 layout (libproc.h). Newer macOS has v6 with ri_energy directly
-// but v4 has enough for an Activity-Monitor-style impact score. Treat the
-// fields as opaque UInt64s; we only read .ri_interrupt_wkups, .ri_pkg_idle_wkups,
-// .ri_user_time, .ri_system_time, and .ri_diskio_bytesread/written.
-private struct RUsageInfoV4 {
-    var ri_uuid: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
-                  UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0)
-    var ri_user_time: UInt64 = 0
-    var ri_system_time: UInt64 = 0
-    var ri_pkg_idle_wkups: UInt64 = 0
-    var ri_interrupt_wkups: UInt64 = 0
-    var ri_pageins: UInt64 = 0
-    var ri_wired_size: UInt64 = 0
-    var ri_resident_size: UInt64 = 0
-    var ri_phys_footprint: UInt64 = 0
-    var ri_proc_start_abstime: UInt64 = 0
-    var ri_proc_exit_abstime: UInt64 = 0
-    var ri_child_user_time: UInt64 = 0
-    var ri_child_system_time: UInt64 = 0
-    var ri_child_pkg_idle_wkups: UInt64 = 0
-    var ri_child_interrupt_wkups: UInt64 = 0
-    var ri_child_pageins: UInt64 = 0
-    var ri_child_elapsed_abstime: UInt64 = 0
-    var ri_diskio_bytesread: UInt64 = 0
-    var ri_diskio_byteswritten: UInt64 = 0
-    var ri_cpu_time_qos_default: UInt64 = 0
-    var ri_cpu_time_qos_maintenance: UInt64 = 0
-    var ri_cpu_time_qos_background: UInt64 = 0
-    var ri_cpu_time_qos_utility: UInt64 = 0
-    var ri_cpu_time_qos_legacy: UInt64 = 0
-    var ri_cpu_time_qos_user_initiated: UInt64 = 0
-    var ri_cpu_time_qos_user_interactive: UInt64 = 0
-    var ri_billed_system_time: UInt64 = 0
-    var ri_serviced_system_time: UInt64 = 0
-}
-
 // MARK: - SMC reader (Apple Silicon-compatible)
 
 // Reads SMC keys via the AppleSMC IOService. Selector 2 = read key.
@@ -318,301 +263,6 @@ struct AmpereShortcuts: AppShortcutsProvider {
 
 #endif
 
-// MARK: - Per-process energy monitor
-
-/// Activity-Monitor-style "energy impact" estimation using proc_pid_rusage.
-/// Not the exact same number macOS shows (Apple combines GPU + thermal + ANE
-/// in their proprietary formula), but the dominant ordering matches.
-private final class EnergyMonitor {
-    struct Entry {
-        let pid: Int32
-        let name: String
-        let energyImpact: Double   // composite "wakeups + CPU" score
-        let cpuPercent: Double     // % CPU averaged over the sample window
-    }
-
-    private var previousCPU: [Int32: UInt64] = [:]
-    private var previousWakeups: [Int32: UInt64] = [:]
-    private var lastSampleAt = Date.distantPast
-    private static let processNameCache = NSCache<NSNumber, NSString>()
-
-    func sample() -> [Entry] {
-        let now = Date()
-        let dt = max(0.1, now.timeIntervalSince(lastSampleAt))
-        lastSampleAt = now
-
-        // 1. Enumerate all PIDs.
-        let cap = proc_listpids(PROC_ALL_PIDS, 0, nil, 0)
-        guard cap > 0 else { return [] }
-        var pidBuf = [Int32](repeating: 0, count: Int(cap) / MemoryLayout<Int32>.size)
-        let got = proc_listpids(PROC_ALL_PIDS, 0, &pidBuf, cap)
-        let count = Int(got) / MemoryLayout<Int32>.size
-        let pids = Array(pidBuf.prefix(count)).filter { $0 > 0 }
-
-        var entries: [Entry] = []
-        var newCPU: [Int32: UInt64] = [:]
-        var newWakeups: [Int32: UInt64] = [:]
-
-        for pid in pids {
-            var info = RUsageInfoV4()
-            let kr = withUnsafeMutablePointer(to: &info) {
-                proc_pid_rusage(pid, RUSAGE_INFO_V4, $0)
-            }
-            if kr != 0 { continue }
-
-            let cpu = info.ri_user_time &+ info.ri_system_time
-            let wakeups = info.ri_pkg_idle_wkups &+ info.ri_interrupt_wkups
-
-            newCPU[pid] = cpu
-            newWakeups[pid] = wakeups
-
-            // Skip first sample — no delta to compute.
-            guard let prevCPU = previousCPU[pid],
-                  let prevWk = previousWakeups[pid] else { continue }
-            let cpuDeltaNs = Double(cpu &- prevCPU)
-            let wkDelta = Double(wakeups &- prevWk)
-
-            // Energy impact heuristic. Idle wakeups are weighted heavily because
-            // they prevent the CPU from staying in low-power state. Tuned to land
-            // in similar territory to Activity Monitor's column.
-            let cpuPct = (cpuDeltaNs / 1e9) / dt * 100.0
-            let impact = cpuPct + (wkDelta / dt) * 0.1
-            guard impact > 0.1 else { continue }
-
-            let name = processName(pid: pid)
-            entries.append(Entry(pid: pid, name: name,
-                                 energyImpact: impact, cpuPercent: cpuPct))
-        }
-
-        previousCPU = newCPU
-        previousWakeups = newWakeups
-
-        return entries.sorted { $0.energyImpact > $1.energyImpact }
-    }
-
-    private func processName(pid: Int32) -> String {
-        if let cached = Self.processNameCache.object(forKey: NSNumber(value: pid)) {
-            return cached as String
-        }
-        var buf = [Int8](repeating: 0, count: Int(PROC_PIDPATHINFO_MAXSIZE))
-        let n = proc_pidpath(pid, &buf, UInt32(buf.count))
-        let path = n > 0 ? String(cString: buf) : "pid \(pid)"
-        let name = (path as NSString).lastPathComponent
-        Self.processNameCache.setObject(name as NSString, forKey: NSNumber(value: pid))
-        return name
-    }
-}
-
-// MARK: - Low Power Mode toggle
-
-// Toggles macOS Low Power Mode by shelling pmset through an authenticated
-// admin prompt. NSAppleScript handles the auth dialog (and caches credentials
-// for the standard ~5-minute window).
-private enum LPMController {
-    static func setEnabled(_ enabled: Bool) -> (success: Bool, message: String) {
-        let value = enabled ? 1 : 0
-        let source = "do shell script \"pmset -a lowpowermode \(value)\" with administrator privileges"
-        var errorDict: NSDictionary?
-        guard let script = NSAppleScript(source: source) else {
-            return (false, "Failed to construct AppleScript.")
-        }
-        _ = script.executeAndReturnError(&errorDict)
-        if let err = errorDict {
-            let msg = (err[NSAppleScript.errorMessage] as? String) ?? "Unknown error"
-            return (false, msg)
-        }
-        return (true, enabled ? "Low Power Mode enabled" : "Low Power Mode disabled")
-    }
-}
-
-// MARK: - Persistent storage helper
-
-// JSON files live in the sandboxed Application Support directory:
-//   ~/Library/Containers/com.codebutler.Ampere/Data/Library/Application Support/Ampere/
-// Writes are debounced — refresh runs every 2s, but disk hits are throttled.
-private final class Storage {
-    static let shared = Storage()
-    private static let writeDebounce: TimeInterval = 30.0
-
-    private let dir: URL
-    private let queue = DispatchQueue(label: "com.codebutler.Ampere.storage", qos: .utility)
-    private var pendingWrites: [String: () -> Void] = [:]
-    private var flushScheduled = false
-
-    private init() {
-        let support = FileManager.default
-            .urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        dir = support.appendingPathComponent("Ampere", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    }
-
-    func load<T: Decodable>(_ type: T.Type, from filename: String) -> T? {
-        let url = dir.appendingPathComponent(filename)
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(type, from: data)
-    }
-
-    func save<T: Encodable>(_ value: T, to filename: String) {
-        queue.async { [weak self] in
-            guard let self else { return }
-            self.pendingWrites[filename] = { [weak self] in
-                guard let self else { return }
-                let url = self.dir.appendingPathComponent(filename)
-                let enc = JSONEncoder()
-                enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-                if let data = try? enc.encode(value) {
-                    try? data.write(to: url, options: .atomic)
-                }
-            }
-            self.scheduleFlush()
-        }
-    }
-
-    private func scheduleFlush() {
-        guard !flushScheduled else { return }
-        flushScheduled = true
-        queue.asyncAfter(deadline: .now() + Self.writeDebounce) { [weak self] in
-            guard let self else { return }
-            for (_, write) in self.pendingWrites { write() }
-            self.pendingWrites.removeAll()
-            self.flushScheduled = false
-        }
-    }
-}
-
-private struct LifetimeStats: Codable {
-    var totalPluggedInSeconds: Double = 0
-    var totalUnpluggedSeconds: Double = 0
-    var firstRecorded: Date = Date()
-    var lifetimeMaxWatts: Int = 0
-}
-
-private struct DailyEnergy: Codable {
-    var today: Day = Day(date: "", wh: 0)
-    var history: [Day] = []      // most recent first, capped to 90 days
-    struct Day: Codable {
-        var date: String
-        var wh: Double
-    }
-}
-
-private struct PlugEventLog: Codable {
-    var events: [Event] = []     // most recent first, capped to 100
-    struct Event: Codable {
-        var at: Date
-        var kind: String         // "plug" | "unplug"
-        var watts: Int           // adapter rating at the time
-        var tier: Int?           // AdapterPowerTier seen at event
-        var familyCode: UInt64?  // for adapter identification later
-        var batteryPercent: Int?
-    }
-}
-
-// MARK: - Sparkline view (custom NSView)
-
-private final class SparklineView: NSView {
-    var samples: [Int] = [] { didSet { needsDisplay = true } }
-    var lineColor: NSColor = .controlAccentColor
-    var fillColor: NSColor = .controlAccentColor.withAlphaComponent(0.15)
-
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        guard samples.count >= 2 else {
-            let dim = NSAttributedString(
-                string: "(no data yet)",
-                attributes: [
-                    .foregroundColor: NSColor.tertiaryLabelColor,
-                    .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
-                ]
-            )
-            dim.draw(at: NSPoint(x: 6, y: (bounds.height - dim.size().height) / 2))
-            return
-        }
-
-        let pad: CGFloat = 2
-        let w = bounds.width - pad * 2
-        let h = bounds.height - pad * 2
-        let maxV = max(samples.max() ?? 1, 1)
-        let stepX = w / CGFloat(samples.count - 1)
-        let scaleY = h / CGFloat(maxV)
-
-        let path = NSBezierPath()
-        let fill = NSBezierPath()
-        for (i, v) in samples.enumerated() {
-            let x = pad + CGFloat(i) * stepX
-            let y = pad + CGFloat(v) * scaleY
-            if i == 0 {
-                path.move(to: NSPoint(x: x, y: y))
-                fill.move(to: NSPoint(x: x, y: pad))
-                fill.line(to: NSPoint(x: x, y: y))
-            } else {
-                path.line(to: NSPoint(x: x, y: y))
-                fill.line(to: NSPoint(x: x, y: y))
-            }
-        }
-        fill.line(to: NSPoint(x: pad + CGFloat(samples.count - 1) * stepX, y: pad))
-        fill.close()
-
-        fillColor.setFill()
-        fill.fill()
-
-        lineColor.setStroke()
-        path.lineWidth = 1.25
-        path.stroke()
-    }
-}
-
-private struct AdapterHistory: Codable {
-    var adapters: [String: Entry] = [:]   // keyed by hex FamilyCode
-    struct Entry: Codable {
-        var watts: Int
-        var firstSeen: Date
-        var lastSeen: Date
-        var sessions: Int
-        var lifetimeWh: Double
-        var lastTier: Int?
-    }
-}
-
-// Rolling activity log writer — append-only file at activity.log, rotates at
-// configured size to .1 (single backup; older entries lost). No third-party
-// logging framework dependency.
-private final class ActivityLog {
-    static let shared = ActivityLog()
-    private static let maxBytes: Int = 1_000_000
-    private let queue = DispatchQueue(label: "com.codebutler.Ampere.activitylog", qos: .utility)
-    private let url: URL
-
-    private init() {
-        let support = FileManager.default
-            .urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        let dir = support.appendingPathComponent("Ampere", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        url = dir.appendingPathComponent("activity.log")
-    }
-
-    func append(_ message: String) {
-        queue.async { [url] in
-            let ts = ISO8601DateFormatter().string(from: Date())
-            let line = "\(ts)  \(message)\n"
-            guard let data = line.data(using: .utf8) else { return }
-            if let handle = try? FileHandle(forWritingTo: url) {
-                _ = try? handle.seekToEnd()
-                try? handle.write(contentsOf: data)
-                try? handle.close()
-            } else {
-                try? data.write(to: url)
-            }
-            // Rotation
-            if let size = try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int,
-               size > Self.maxBytes {
-                let backup = url.deletingLastPathComponent().appendingPathComponent("activity.log.1")
-                try? FileManager.default.removeItem(at: backup)
-                try? FileManager.default.moveItem(at: url, to: backup)
-            }
-        }
-    }
-}
 
 // MARK: - AppleScript scripting hooks
 //
@@ -674,8 +324,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private static let mfgDateKey = "ManufactureDate"             // (in BatteryData) packed int
     private static let cellVoltageKey = "CellVoltage"             // [Int] mV per cell
     private static let slowChargerTier = 1
+    // Anything tier >= this is treated as the macOS "Fast Charge" class on
+    // 96 W / 140 W adapters. The exact semantics of higher tier values aren't
+    // documented; observation says tier 2 = normal, tier ≥ 3 = fast.
+    private static let fastChargerTier = 3
     private static let cellImbalanceWarnMv = 50                   // delta threshold for warning
-    private static let chargeSpeedSampleSeconds: TimeInterval = 300  // 5-minute rolling window
     private static let appleSmartBatteryClass = "AppleSmartBattery"
 
     // Darwin notification posted by PerfPowerServices (PLBatteryAgent) when its
@@ -684,77 +337,25 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private static let slowChargerNotification = "com.apple.PerfPowerServices.slowChargerUpdatedNotification"
 
     private var statusItem: NSStatusItem!
-    private var batteryItem: NSMenuItem!
-    private var powerSourceItem: NSMenuItem!
     private var adapterItem: NSMenuItem!
     private var pdProfileItem: NSMenuItem!
-    private var pdSpecItem: NSMenuItem!
-    private var healthItem: NSMenuItem!
-    private var slowChargerItem: NSMenuItem!
+    private var slowChargerItem: NSMenuItem!     // really "charger speed" — repurposed
     private var drainingItem: NSMenuItem!
-    private var lpmItem: NSMenuItem!
     private var obcPausedItem: NSMenuItem!
-    private var chargeSpeedItem: NSMenuItem!
     private var efficiencyItem: NSMenuItem!
     private var cellImbalanceItem: NSMenuItem!
-    private var sessionItem: NSMenuItem!
     private var refreshTimer: Timer?
     private var powerSourceRunLoopSource: CFRunLoopSource?
     private var slowChargerNotifyToken: Int32 = NOTIFY_TOKEN_INVALID
 
-    // Rolling samples for charge-rate computation. (timestamp, percent).
-    private var capacitySamples: [(Date, Int)] = []
-
-    // Charge-session state. Set on plug-in edge, cleared on unplug.
-    private var previousAdapterWatts: Int = 0
-    private var sessionStart: Date?
-    private var sessionStartPct: Int?
-    private var sessionStartEnergyMwh: Int?
-
-    // Wattage extrema observed since this process launched.
-    private var sessionMaxWatts: Int = 0
-
-    // Persisted aggregates.
-    private var lifetime: LifetimeStats = Storage.shared.load(LifetimeStats.self, from: "lifetime.json")
-                                            ?? LifetimeStats()
-    private var dailyEnergy: DailyEnergy = Storage.shared.load(DailyEnergy.self, from: "daily-energy.json")
-                                            ?? DailyEnergy()
-    private var plugLog: PlugEventLog = Storage.shared.load(PlugEventLog.self, from: "plug-events.json")
-                                            ?? PlugEventLog()
-    private var adapterHistory: AdapterHistory = Storage.shared.load(AdapterHistory.self, from: "adapters.json")
-                                            ?? AdapterHistory()
-    private var adaptersMenuItem: NSMenuItem!
+    // Tracks adapter connect/disconnect edges for the "Notify when unplugged"
+    // notification. In-memory only.
 
     // Notifications: opt-in via menu, persisted in UserDefaults.
-    @objc dynamic private var notifyOnSlowCharger: Bool {
-        get { UserDefaults.standard.bool(forKey: "Ampere.notifyOnSlowCharger") }
-        set { UserDefaults.standard.set(newValue, forKey: "Ampere.notifyOnSlowCharger") }
-    }
-    @objc dynamic private var notifyOnFullCharge: Bool {
-        get { UserDefaults.standard.bool(forKey: "Ampere.notifyOnFullCharge") }
-        set { UserDefaults.standard.set(newValue, forKey: "Ampere.notifyOnFullCharge") }
-    }
-    @objc dynamic private var notifyOnUnplug: Bool {
-        get { UserDefaults.standard.bool(forKey: "Ampere.notifyOnUnplug") }
-        set { UserDefaults.standard.set(newValue, forKey: "Ampere.notifyOnUnplug") }
-    }
     private var previousSlowChargerState: Bool = false
-    private var previousChargedState: Bool = false
     private var notificationsAuthorized = false
-    private var notifySlowChargerItem: NSMenuItem!
-    private var notifyFullItem: NSMenuItem!
-    private var notifyUnplugItem: NSMenuItem!
     private var portItem: NSMenuItem!   // shows active charging port in main menu
     private var usbDrawItem: NSMenuItem!
-
-    @objc dynamic private var showPercentageInMenuBar: Bool {
-        get {
-            if UserDefaults.standard.object(forKey: "Ampere.showPercentage") == nil { return true }
-            return UserDefaults.standard.bool(forKey: "Ampere.showPercentage")
-        }
-        set { UserDefaults.standard.set(newValue, forKey: "Ampere.showPercentage") }
-    }
-    private var showPercentageItem: NSMenuItem!
 
     // Power-user override: a printf-style template like "${watts}W ${volts}V"
     // set via `defaults write com.codebutler.Ampere Ampere.menuBarTemplate '...'`.
@@ -770,35 +371,28 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     // Sparkline (custom view embedded in an NSMenuItem) of last 60 wattage samples.
-    private var sparklineItem: NSMenuItem!
-    private var sparklineView: SparklineView!
-    private var wattageSamples: [Int] = []
-    private static let sparklineSampleCap = 60
 
     // Debug window — single tabbed window that consolidates Inspector,
-    // Debug dump, Recent plug events, and All ports.
+    // Debug dump, Recent plug events, All ports, and Known adapters.
+    // Inspector / Debug are text views; the rest are tables.
     private var debugWindowController: NSWindowController?
+    private var aboutWindowController: NSWindowController?
     private var debugInspectorTextView: NSTextView?
     private var debugDumpTextView: NSTextView?
-    private var debugPlugEventsTextView: NSTextView?
-    private var debugPortsTextView: NSTextView?
+    private var debugPortsTable: NSTableView?
+    private var debugPDProfilesTable: NSTableView?
+    private var debugEmptyLabels: [String: NSTextField] = [:]
 
-    // Animated charging icon (subtle pulse via opacity toggle).
-    private var iconPulseTimer: Timer?
-    private var iconPulseIsHigh = true
+    // Snapshots backing the tables (read on the main queue during refresh).
+    private var portsRows: [PortInfo] = []
+    private var pdProfilesRows: [(index: Int, mv: Int, ma: Int, watts: Int, active: Bool)] = []
 
     private var fullMenu: NSMenu!
 
     // Per-process energy + SMC sensors (require non-sandboxed build).
-    private var energyMonitor = EnergyMonitor()
-    private var energyMenuItem: NSMenuItem!
     private lazy var smcReader = SMCReader()
 
     // Tracking state for the persisted aggregates.
-    private var lastRefreshAt: Date?
-    private var lastWallEnergyMwh: Int?
-    private var todayItem: NSMenuItem!
-    private var lifetimeItem: NSMenuItem!
     private var launchAtLoginItem: NSMenuItem!
 
     static func main() {
@@ -814,109 +408,47 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ aNotification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
 
-        batteryItem = makeInfoItem()
-        powerSourceItem = makeInfoItem()
         adapterItem = makeInfoItem()
         pdProfileItem = makeInfoItem()
-        pdSpecItem = makeInfoItem()
-        healthItem = makeInfoItem()
-        slowChargerItem = makeWarningItem("⚠︎ Slow Charger")
-        slowChargerItem.attributedTitle = NSAttributedString(
-            string: "⚠︎ Slow Charger",
-            attributes: [.foregroundColor: NSColor.systemOrange]
-        )
+        // Single charger-speed row that always shows when an adapter is
+        // connected; colored/labeled by AdapterPowerTier.
+        slowChargerItem = makeInfoItem()
         drainingItem = makeWarningItem("⚠︎ Drawing from battery — adapter underpowered")
-        lpmItem = NSMenuItem(title: "Low Power Mode",
-                             action: #selector(toggleLowPowerMode),
-                             keyEquivalent: "")
-        lpmItem.target = self
         obcPausedItem = makeInfoItem(); obcPausedItem.isHidden = true
         obcPausedItem.title = L("Charging on hold (Optimized Battery Charging)")
-        chargeSpeedItem = makeInfoItem(); chargeSpeedItem.isHidden = true
         efficiencyItem = makeInfoItem(); efficiencyItem.isHidden = true
         cellImbalanceItem = makeWarningItem(L("⚠︎ Cell voltage imbalance detected"))
-        sessionItem = makeInfoItem(); sessionItem.isHidden = true
-        energyMenuItem = NSMenuItem(title: L("Apps using significant energy"),
-                                    action: nil, keyEquivalent: "")
-        todayItem = makeInfoItem()
-        lifetimeItem = makeInfoItem()
-        launchAtLoginItem = NSMenuItem(title: L("Launch Ampere at Login"),
+        launchAtLoginItem = NSMenuItem(title: L("Launch at Login"),
                                        action: #selector(toggleLaunchAtLogin),
                                        keyEquivalent: "")
         launchAtLoginItem.target = self
-        adaptersMenuItem = NSMenuItem(title: L("Known adapters"), action: nil, keyEquivalent: "")
-        notifySlowChargerItem = NSMenuItem(title: L("Notify on slow charger"),
-                                           action: #selector(toggleNotify(_:)),
-                                           keyEquivalent: "")
-        notifySlowChargerItem.target = self
-        notifySlowChargerItem.tag = 1
-        notifyFullItem = NSMenuItem(title: L("Notify when fully charged"),
-                                    action: #selector(toggleNotify(_:)),
-                                    keyEquivalent: "")
-        notifyFullItem.target = self
-        notifyFullItem.tag = 2
-        notifyUnplugItem = NSMenuItem(title: L("Notify when unplugged"),
-                                      action: #selector(toggleNotify(_:)),
-                                      keyEquivalent: "")
-        notifyUnplugItem.target = self
-        notifyUnplugItem.tag = 3
         portItem = makeInfoItem(); portItem.isHidden = true
         usbDrawItem = makeInfoItem(); usbDrawItem.isHidden = true
-        showPercentageItem = NSMenuItem(title: L("Show percentage in menu bar"),
-                                        action: #selector(toggleShowPercentage),
-                                        keyEquivalent: "")
-        showPercentageItem.target = self
-
-        sparklineView = SparklineView(frame: NSRect(x: 0, y: 0, width: 220, height: 28))
-        sparklineItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-        sparklineItem.view = sparklineView
-        sparklineItem.isHidden = true
 
         let menu = NSMenu()
-        menu.addItem(batteryItem)
-        menu.addItem(powerSourceItem)
+        menu.addItem(slowChargerItem)
         menu.addItem(adapterItem)
         menu.addItem(pdProfileItem)
-        menu.addItem(pdSpecItem)
         menu.addItem(portItem)
         menu.addItem(usbDrawItem)
-        menu.addItem(chargeSpeedItem)
         menu.addItem(efficiencyItem)
-        menu.addItem(sessionItem)
-        menu.addItem(sparklineItem)
-        menu.addItem(healthItem)
         menu.addItem(NSMenuItem.separator())
-        menu.addItem(slowChargerItem)
         menu.addItem(drainingItem)
         menu.addItem(cellImbalanceItem)
         menu.addItem(obcPausedItem)
-        menu.addItem(lpmItem)
         menu.addItem(NSMenuItem.separator())
-        menu.addItem(todayItem)
-        menu.addItem(lifetimeItem)
-        menu.addItem(NSMenuItem.separator())
-        menu.addItem(withTitle: L("Open Battery Settings…"),
-                     action: #selector(openBatterySettings),
-                     keyEquivalent: "")
         menu.addItem(launchAtLoginItem)
-        menu.addItem(notifySlowChargerItem)
-        menu.addItem(notifyFullItem)
-        menu.addItem(notifyUnplugItem)
-        menu.addItem(NSMenuItem.separator())
-        menu.addItem(withTitle: L("Hide system Battery menu…"),
-                     action: #selector(openControlCenterSettings),
-                     keyEquivalent: "")
-        menu.addItem(adaptersMenuItem)
-        menu.addItem(energyMenuItem)
-        menu.addItem(showPercentageItem)
-        menu.addItem(withTitle: L("Open Debug Window…"),
-                     action: #selector(toggleDebugWindow),
-                     keyEquivalent: "i")
-        menu.addItem(NSMenuItem.separator())
         menu.addItem(withTitle: L("About Ampere"),
                      action: #selector(showAbout),
                      keyEquivalent: "")
-        menu.addItem(withTitle: L("Quit Ampere"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        // Tahoe auto-assigns SF Symbol icons to standard selectors like
+        // `terminate:`. Routing through our own selector skips the heuristic
+        // while still terminating cleanly.
+        let quitItem = menu.addItem(withTitle: L("Quit Ampere"),
+                                    action: #selector(quitAmpere),
+                                    keyEquivalent: "q")
+        quitItem.target = self
+        quitItem.image = nil
         fullMenu = menu
 
         statusItem.menu = fullMenu
@@ -941,34 +473,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         RunLoop.main.add(timer, forMode: .common)
         refreshTimer = timer
 
-        // If any notification toggle is already on, ensure we're authorized.
-        if notifyOnSlowCharger || notifyOnFullCharge || notifyOnUnplug {
-            requestNotificationsAuthorizationIfNeeded()
-        }
+        requestNotificationsAuthorizationIfNeeded()
 
         refresh()
-        showFirstRunWelcomeIfNeeded()
-    }
-
-    private func showFirstRunWelcomeIfNeeded() {
-        let key = "Ampere.hasShownWelcome"
-        guard !UserDefaults.standard.bool(forKey: key) else { return }
-        UserDefaults.standard.set(true, forKey: key)
-        let alert = NSAlert()
-        alert.messageText = L("Welcome to Ampere")
-        alert.informativeText = """
-            Ampere lives in your menu bar. It shows wattage when charging, battery percent when on battery, and warns when something's off — slow charger, draining despite an adapter, cell voltage imbalance, etc.
-
-            Built to replace the system Battery menu: once you've used it for a bit, you can hide macOS's Battery menu from Control Center settings (there's a shortcut for that in the menu).
-
-            All data comes from public IOKit APIs and reverse-engineered IOReg keys. Nothing leaves your Mac.
-            """
-        alert.alertStyle = .informational
-        alert.addButton(withTitle: "Got it")
-        alert.addButton(withTitle: "Hide System Battery Menu…")
-        if alert.runModal() == .alertSecondButtonReturn {
-            openControlCenterSettings()
-        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -992,72 +499,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let asb = readAppleSmartBattery()
 
         updateStatusBar(adapter: adapter, battery: battery)
-        updateBatteryItem(battery)
-        updatePowerSourceItem(battery)
         updateAdapterItem(adapter)
-        updatePDProfileItem(adapter)
-        updatePDSpecItem(asb)
-        updateHealthItem(asb, battery)
+        updatePDProfileItem(adapter, asb)
         updateSlowChargerItem(adapter)
         updateDrainingItem(adapter: adapter, battery: battery)
         updateOBCPausedItem(adapter: adapter, battery: battery)
-        updateLPMItem()
-        updateChargeSpeedItem(battery: battery)
         updateEfficiencyItem(adapter: adapter, asb: asb)
         updateCellImbalanceItem(asb: asb)
-        trackSession(adapter: adapter, battery: battery, asb: asb)
-        updateSessionItem(battery: battery, asb: asb)
-        trackPersistedAggregates(adapter: adapter, asb: asb)
-        updateLifetimeItems()
         updateLaunchAtLoginItem()
-        updateNotifyItems()
-        updateShowPercentageItem()
         checkNotificationTriggers(adapter: adapter, battery: battery)
         let ports = enumeratePorts(asb: asb)
         updatePortItem(ports: ports)
         updateUsbDrawItem(battery: battery)
-        updateEnergyMenu()
-        updateAdaptersMenu()
-        updateSparkline(adapter: adapter)
         updateDebugWindow(adapter: adapter, asb: asb, ports: ports)
-        updateIconPulse(adapter: adapter, battery: battery)
         updateTooltip(adapter: adapter, battery: battery)
-    }
-
-    private func updateSparkline(adapter: [String: Any]?) {
-        let watts = adapter?[kIOPSPowerAdapterWattsKey] as? Int ?? 0
-        wattageSamples.append(watts)
-        if wattageSamples.count > Self.sparklineSampleCap {
-            wattageSamples.removeFirst(wattageSamples.count - Self.sparklineSampleCap)
-        }
-        // Only show sparkline when there's something interesting (currently
-        // charging or any nonzero sample in the recent window).
-        if wattageSamples.contains(where: { $0 > 0 }) {
-            sparklineView.samples = wattageSamples
-            sparklineItem.isHidden = false
-        } else {
-            sparklineItem.isHidden = true
-        }
-    }
-
-    // Subtle pulse on the bolt icon while actively charging — toggles button
-    // alphaValue between 0.65 and 1.0 every ~1.2 s. Disabled when not charging
-    // (icon stays solid).
-    private func updateIconPulse(adapter: [String: Any]?, battery: Battery?) {
-        let watts = adapter?[kIOPSPowerAdapterWattsKey] as? Int ?? 0
-        let actively = watts > 0 && (battery?.isCharging ?? false)
-        if actively && iconPulseTimer == nil {
-            iconPulseTimer = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: true) { [weak self] _ in
-                guard let self else { return }
-                self.iconPulseIsHigh.toggle()
-                self.statusItem.button?.animator().alphaValue = self.iconPulseIsHigh ? 1.0 : 0.65
-            }
-            RunLoop.main.add(iconPulseTimer!, forMode: .common)
-        } else if !actively, let timer = iconPulseTimer {
-            timer.invalidate()
-            iconPulseTimer = nil
-            statusItem.button?.alphaValue = 1.0
-        }
     }
 
     @objc private func toggleDebugWindow() {
@@ -1078,10 +533,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let tabView = NSTabView(frame: window.contentView!.bounds)
         tabView.autoresizingMask = [.width, .height]
 
-        debugInspectorTextView = Self.addTab(to: tabView, label: "Inspector")
-        debugDumpTextView      = Self.addTab(to: tabView, label: "Debug")
-        debugPlugEventsTextView = Self.addTab(to: tabView, label: "Recent plug events")
-        debugPortsTextView      = Self.addTab(to: tabView, label: "Ports")
+        debugInspectorTextView = addTextTab(to: tabView, label: "Inspector")
+        debugDumpTextView      = addTextTab(to: tabView, label: "Debug")
+        debugPortsTable = addTableTab(
+            to: tabView, label: "Ports", identifier: "ports",
+            columns: [("active", "", 30), ("label", "Port", 240),
+                      ("class", "Class", 240)])
+        debugPDProfilesTable = addTableTab(
+            to: tabView, label: "PD profiles", identifier: "pdProfiles",
+            columns: [("active", "", 30), ("idx", "#", 40),
+                      ("v", "Volts", 70), ("a", "Amps", 70),
+                      ("w", "Watts", 70)])
 
         window.contentView?.addSubview(tabView)
 
@@ -1093,7 +555,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         refresh()
     }
 
-    private static func addTab(to tabView: NSTabView, label: String) -> NSTextView {
+    private func addTextTab(to tabView: NSTabView, label: String) -> NSTextView {
         let item = NSTabViewItem(identifier: label)
         item.label = label
         let container = NSView(frame: tabView.bounds)
@@ -1118,14 +580,90 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return textView
     }
 
+    private func addTableTab(to tabView: NSTabView,
+                             label: String,
+                             identifier id: String,
+                             columns: [(id: String, title: String, width: CGFloat)]) -> NSTableView {
+        let item = NSTabViewItem(identifier: id)
+        item.label = label
+        let container = NSView(frame: tabView.bounds)
+        container.autoresizingMask = [.width, .height]
+
+        let scroll = NSScrollView(frame: container.bounds)
+        scroll.autoresizingMask = [.width, .height]
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = false
+        scroll.borderType = .noBorder
+
+        let table = NSTableView(frame: scroll.bounds)
+        table.identifier = NSUserInterfaceItemIdentifier(id)
+        table.usesAlternatingRowBackgroundColors = true
+        table.gridStyleMask = []
+        table.allowsMultipleSelection = false
+        table.allowsColumnReordering = false
+        table.style = .inset
+        table.rowSizeStyle = .small
+        table.dataSource = self
+        table.delegate = self
+        for col in columns {
+            let tc = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(col.id))
+            tc.title = col.title
+            tc.width = col.width
+            tc.minWidth = 30
+            tc.resizingMask = [.userResizingMask, .autoresizingMask]
+            table.addTableColumn(tc)
+        }
+        scroll.documentView = table
+        container.addSubview(scroll)
+
+        // Centered empty-state label (hidden when there are rows).
+        let empty = NSTextField(labelWithString: "")
+        empty.textColor = .tertiaryLabelColor
+        empty.alignment = .center
+        empty.font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        empty.frame = container.bounds
+        empty.autoresizingMask = [.width, .height]
+        empty.isHidden = true
+        container.addSubview(empty)
+        debugEmptyLabels[id] = empty
+
+        item.view = container
+        tabView.addTabViewItem(item)
+        return table
+    }
+
     private func updateDebugWindow(adapter: [String: Any]?,
                                    asb: [String: Any]?,
                                    ports: [PortInfo]) {
         guard debugWindowController?.window?.isVisible == true else { return }
-        debugInspectorTextView?.string  = buildInspectorJSON(adapter: adapter, asb: asb)
-        debugDumpTextView?.string       = buildDebugDump(adapter: adapter, asb: asb)
-        debugPlugEventsTextView?.string = buildPlugEventsText()
-        debugPortsTextView?.string      = buildPortsText(ports: ports)
+        debugInspectorTextView?.string = buildInspectorJSON(adapter: adapter, asb: asb)
+        debugDumpTextView?.string      = buildDebugDump(adapter: adapter, asb: asb)
+
+        portsRows = ports
+        pdProfilesRows = extractPDProfiles(adapter: adapter)
+
+        debugPortsTable?.reloadData()
+        debugPDProfilesTable?.reloadData()
+
+        debugEmptyLabels["ports"]?.stringValue = "No ports detected."
+        debugEmptyLabels["ports"]?.isHidden = !portsRows.isEmpty
+        debugEmptyLabels["pdProfiles"]?.stringValue = "No USB-PD adapter connected."
+        debugEmptyLabels["pdProfiles"]?.isHidden = !pdProfilesRows.isEmpty
+    }
+
+    private func extractPDProfiles(adapter: [String: Any]?)
+        -> [(index: Int, mv: Int, ma: Int, watts: Int, active: Bool)] {
+        guard let adapter,
+              let menu = adapter[Self.usbHvcMenuKey] as? [[String: Any]],
+              !menu.isEmpty else { return [] }
+        let activeIdx = adapter[Self.usbHvcIndexKey] as? Int ?? -1
+        return menu.enumerated().map { (i, p) in
+            let mv = p[Self.pdMaxVoltageKey] as? Int ?? 0
+            let ma = p[Self.pdMaxCurrentKey] as? Int ?? 0
+            return (index: i, mv: mv, ma: ma,
+                    watts: (mv * ma) / 1_000_000,
+                    active: i == activeIdx)
+        }
     }
 
     private func buildInspectorJSON(adapter: [String: Any]?, asb: [String: Any]?) -> String {
@@ -1248,91 +786,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             .joined(separator: "\n") + "\n"
     }
 
-    private func buildPlugEventsText() -> String {
-        if plugLog.events.isEmpty { return "(no events recorded yet)\n" }
-        let df = DateFormatter()
-        df.dateFormat = "MMM d  HH:mm"
-        var lines: [String] = []
-        for event in plugLog.events.prefix(50) {
-            let when = df.string(from: event.at)
-            var bits = ["\(when)  \(event.kind == "plug" ? "▲ plug" : "▼ unplug")"]
-            if event.watts > 0 { bits.append("\(event.watts) W") }
-            if let pct = event.batteryPercent { bits.append("\(pct)%") }
-            if event.tier == 1 { bits.append("⚠︎ slow") }
-            lines.append(bits.joined(separator: "  ·  "))
-        }
-        if plugLog.events.count > 50 {
-            lines.append("+ \(plugLog.events.count - 50) older")
-        }
-        return lines.joined(separator: "\n") + "\n"
-    }
-
-    private func buildPortsText(ports: [PortInfo]) -> String {
-        if ports.isEmpty { return "(no ports detected)\n" }
-        return ports
-            .map { p in
-                let mark = p.isActiveCharging ? "⚡ " : "   "
-                return "\(mark)\(portLabel(p, ports: ports))   [\(p.className)]"
-            }
-            .joined(separator: "\n") + "\n"
-    }
-
-    @objc private func toggleShowPercentage() {
-        showPercentageInMenuBar.toggle()
-        refresh()
-    }
-
-    private func updateShowPercentageItem() {
-        showPercentageItem.state = showPercentageInMenuBar ? .on : .off
-    }
-
-    private func updateAdaptersMenu() {
-        let submenu = NSMenu(title: "Known adapters")
-        if adapterHistory.adapters.isEmpty {
-            let item = NSMenuItem(title: "  (no adapters seen yet)", action: nil, keyEquivalent: "")
-            item.isEnabled = false
-            submenu.addItem(item)
-        } else {
-            let df = DateFormatter()
-            df.dateStyle = .short
-            // Sort: highest session count first.
-            let sorted = adapterHistory.adapters.sorted { $0.value.sessions > $1.value.sessions }
-            for (family, entry) in sorted {
-                addMonoItem(submenu,
-                            String(format: "  %@  %dW  ·  %d session%@  ·  %.0f Wh  ·  first %@",
-                                   family, entry.watts,
-                                   entry.sessions, entry.sessions == 1 ? "" : "s",
-                                   entry.lifetimeWh,
-                                   df.string(from: entry.firstSeen)))
-            }
-        }
-        adaptersMenuItem.submenu = submenu
-    }
-
-    @objc private func openBatterySettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.battery") {
-            NSWorkspace.shared.open(url)
-        }
-    }
-
-    // The system Battery menu extra is controlled from Control Center settings.
-    // No public API to programmatically hide it; best we can do is jump the
-    // user there with a brief explanation.
-    @objc private func openControlCenterSettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.controlcenter") {
-            NSWorkspace.shared.open(url)
-        }
-        let alert = NSAlert()
-        alert.messageText = "Hide the system Battery menu"
-        alert.informativeText = """
-            In Control Center settings, scroll to Battery and set "Show in Menu Bar" to Off.
-            Ampere shows everything that menu shows (plus more), so you only need one.
-            """
-        alert.alertStyle = .informational
-        alert.addButton(withTitle: "OK")
-        alert.runModal()
-    }
-
     // MARK: - Notifications
 
     private func requestNotificationsAuthorizationIfNeeded() {
@@ -1350,25 +803,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc private func toggleNotify(_ sender: NSMenuItem) {
-        switch sender.tag {
-        case 1: notifyOnSlowCharger.toggle()
-        case 2: notifyOnFullCharge.toggle()
-        case 3: notifyOnUnplug.toggle()
-        default: break
-        }
-        if notifyOnSlowCharger || notifyOnFullCharge || notifyOnUnplug {
-            requestNotificationsAuthorizationIfNeeded()
-        }
-        updateNotifyItems()
-    }
-
-    private func updateNotifyItems() {
-        notifySlowChargerItem.state = notifyOnSlowCharger ? .on : .off
-        notifyFullItem.state = notifyOnFullCharge ? .on : .off
-        notifyUnplugItem.state = notifyOnUnplug ? .on : .off
-    }
-
     private func postNotification(title: String, body: String, identifier: String) {
         guard notificationsAuthorized else { return }
         let content = UNMutableNotificationContent()
@@ -1383,34 +817,96 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let watts = adapter?[kIOPSPowerAdapterWattsKey] as? Int ?? 0
         let tier = adapter?[Self.adapterPowerTierKey] as? Int
         let isSlow = watts > 0 && tier == Self.slowChargerTier
-        if notifyOnSlowCharger, isSlow, !previousSlowChargerState {
+        if isSlow, !previousSlowChargerState {
             postNotification(title: "Slow charger detected",
                              body: "macOS has classified this adapter as tier 1 (slow). Charging will be much slower than usual.",
                              identifier: "ampere.slowCharger")
         }
         previousSlowChargerState = isSlow
+    }
 
-        let charged = battery?.isCharged ?? false
-        if notifyOnFullCharge, charged, !previousChargedState {
-            postNotification(title: "Battery fully charged",
-                             body: "Your Mac is at 100%.",
-                             identifier: "ampere.full")
-        }
-        previousChargedState = charged
+    @objc private func quitAmpere() {
+        NSApp.terminate(nil)
     }
 
     @objc private func showAbout() {
         NSApplication.shared.activate(ignoringOtherApps: true)
-        let credits = NSAttributedString(string: """
-            Originally inspired by WhatWatt by Jiawei Chen.
-            Reverse-engineering and rewrite by @codebutler.
-            """, attributes: [
-                .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
-                .foregroundColor: NSColor.secondaryLabelColor
-            ])
-        NSApplication.shared.orderFrontStandardAboutPanel(options: [
-            .credits: credits
+        if let wc = aboutWindowController {
+            wc.window?.makeKeyAndOrderFront(nil)
+            return
+        }
+
+        let info = Bundle.main.infoDictionary ?? [:]
+        let appName = (info["CFBundleName"] as? String) ?? "Ampere"
+        let shortVersion = (info["CFBundleShortVersionString"] as? String) ?? ""
+        let build = (info["CFBundleVersion"] as? String) ?? ""
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 360, height: 280),
+            styleMask: [.titled, .closable, .miniaturizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = ""
+        window.isReleasedWhenClosed = false
+
+        let icon = NSImageView(image: NSApplication.shared.applicationIconImage)
+        icon.imageScaling = .scaleProportionallyUpOrDown
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            icon.widthAnchor.constraint(equalToConstant: 96),
+            icon.heightAnchor.constraint(equalToConstant: 96),
         ])
+
+        let nameField = NSTextField(labelWithString: appName)
+        nameField.font = .boldSystemFont(ofSize: 18)
+
+        let versionField = NSTextField(labelWithString:
+            shortVersion.isEmpty ? "" : "Version \(shortVersion)\(build.isEmpty ? "" : " (\(build))")")
+        versionField.textColor = .secondaryLabelColor
+        versionField.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+
+        let credits = NSTextField(wrappingLabelWithString:
+            "Originally inspired by WhatWatt by Jiawei Chen.\nReverse-engineering and rewrite by @codebutler.")
+        credits.alignment = .center
+        credits.textColor = .secondaryLabelColor
+        credits.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        credits.preferredMaxLayoutWidth = 300
+
+        let debugButton = NSButton(title: "Open Debug Window…",
+                                   target: self,
+                                   action: #selector(openDebugFromAbout(_:)))
+        debugButton.bezelStyle = .rounded
+
+        let stack = NSStackView(views: [icon, nameField, versionField, credits, debugButton])
+        stack.orientation = .vertical
+        stack.alignment = .centerX
+        stack.spacing = 8
+        stack.setCustomSpacing(2, after: nameField)
+        stack.setCustomSpacing(14, after: versionField)
+        stack.setCustomSpacing(18, after: credits)
+        stack.edgeInsets = NSEdgeInsets(top: 24, left: 24, bottom: 24, right: 24)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        let content = NSView()
+        content.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: content.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+        ])
+        window.contentView = content
+        window.center()
+
+        let wc = NSWindowController(window: window)
+        aboutWindowController = wc
+        wc.window?.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func openDebugFromAbout(_ sender: Any?) {
+        aboutWindowController?.window?.performClose(nil)
+        toggleDebugWindow()
     }
 
     // MARK: - Status bar title
@@ -1427,12 +923,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             text = " " + applyMenuBarTemplate(template, adapter: adapter, battery: battery)
         } else if watts > 0 {
             text = " \(watts) W"        // leading space gives breathing room from the icon
-        } else if let pctVal = battery?.capacityPercent, showPercentageInMenuBar {
-            text = " \(pctVal)%"
-        } else if showPercentageInMenuBar {
-            text = " —"
         } else {
-            text = ""                   // icon only
+            text = ""                   // icon only when on battery; system menu shows %
         }
 
         let color: NSColor
@@ -1457,7 +949,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if watts > 0 && tier == Self.slowChargerTier {
             symbolName = "exclamationmark.triangle.fill"
         } else if watts > 0 {
-            symbolName = "bolt.fill"
+            symbolName = "powerplug.portrait.fill"
         } else {
             // battery.0..battery.100 in 25% increments.
             switch pct {
@@ -1482,33 +974,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Menu items
 
-    private func updateBatteryItem(_ battery: Battery?) {
-        guard let battery, let pct = battery.capacityPercent else {
-            batteryItem.title = "Battery: —"
-            return
-        }
-        var parts: [String] = ["Battery: \(pct)%"]
-        if battery.isCharged {
-            parts.append("fully charged")
-        } else if let mins = battery.timeToFullMinutes, battery.isCharging {
-            parts.append("\(formatMinutes(mins)) to full")
-        } else if let mins = battery.timeToEmptyMinutes, !battery.isOnAC {
-            parts.append("\(formatMinutes(mins)) remaining")
-        }
-        batteryItem.title = parts.joined(separator: " — ")
-    }
-
-    private func updatePowerSourceItem(_ battery: Battery?) {
-        let label: String
-        switch battery?.providingSource {
-        case .ac: label = "Power: AC"
-        case .battery: label = "Power: Battery"
-        case .ups: label = "Power: UPS"
-        case .none: label = "Power: —"
-        }
-        powerSourceItem.title = label
-    }
-
     private func updateAdapterItem(_ adapter: [String: Any]?) {
         guard let adapter, let watts = adapter[kIOPSPowerAdapterWattsKey] as? Int, watts > 0 else {
             adapterItem.title = "Adapter: not connected"
@@ -1524,7 +989,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func updatePDProfileItem(_ adapter: [String: Any]?) {
+    private func updatePDProfileItem(_ adapter: [String: Any]?, _ asb: [String: Any]?) {
         guard let adapter,
               let menu = adapter[Self.usbHvcMenuKey] as? [[String: Any]],
               !menu.isEmpty,
@@ -1539,25 +1004,62 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let mv = profile[Self.pdMaxVoltageKey] as? Int ?? 0
         let ma = profile[Self.pdMaxCurrentKey] as? Int ?? 0
 
-        // Compute the adapter's most powerful advertised profile for the
-        // "you could get up to X W" comparison.
+        // Most powerful advertised profile, for the "up to X W" headroom.
         let maxWatts = menu.compactMap { p -> Int? in
             guard let v = p[Self.pdMaxVoltageKey] as? Int,
                   let a = p[Self.pdMaxCurrentKey] as? Int else { return nil }
             return (v * a) / 1_000_000
         }.max() ?? 0
 
+        // PD spec revision from FedDetails (active port).
+        var specSuffix = ""
+        if let asb,
+           let fedDetails = asb[Self.fedDetailsKey] as? [[String: Any]],
+           let active = fedDetails.first(where: { ($0[Self.fedExternalConnectedKey] as? Int) == 1 }),
+           let rev = active[Self.fedPdSpecRevisionKey] as? Int {
+            let revString: String
+            switch rev {
+            case 0: revString = "1.0"
+            case 1: revString = "2.0"
+            case 2: revString = "3.0"
+            case 3: revString = "3.1 (EPR)"
+            default: revString = "rev \(rev)"
+            }
+            specSuffix = "USB-PD \(revString)"
+        }
+
         pdProfileItem.title = String(
-            format: "USB-PD: profile %d of %d (%.0f V / %.2f A, %d W max)",
-            activeIdx + 1, menu.count,
-            Double(mv) / 1000.0, Double(ma) / 1000.0, maxWatts
+            format: "%@: %.0f V / %.2f A, %d W max",
+            specSuffix,
+            Double(mv) / 1000.0, Double(ma) / 1000.0, maxWatts,
         )
     }
 
     private func updateSlowChargerItem(_ adapter: [String: Any]?) {
         let watts = adapter?[kIOPSPowerAdapterWattsKey] as? Int ?? 0
-        let tier = adapter?[Self.adapterPowerTierKey] as? Int
-        slowChargerItem.isHidden = !(watts > 0 && tier == Self.slowChargerTier)
+        let tier = adapter?[Self.adapterPowerTierKey] as? Int ?? 0
+        guard watts > 0 else {
+            slowChargerItem.isHidden = true
+            return
+        }
+        slowChargerItem.isHidden = false
+
+        let label: String
+        let color: NSColor
+        if tier == Self.slowChargerTier {
+            label = "⚠︎ Slow Charger"
+            color = .systemOrange
+        } else if tier >= Self.fastChargerTier {
+            label = "⚡ Fast Charger"
+            color = .systemGreen
+        } else {
+            // Tier 0/2 — normal speed, no special class.
+            label = "Charger speed: normal"
+            color = .labelColor
+        }
+        slowChargerItem.attributedTitle = NSAttributedString(
+            string: label, attributes: [.foregroundColor: color]
+        )
     }
 
     // Adapter plugged in, but system has switched to battery to keep up with
@@ -1584,110 +1086,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         obcPausedItem.isHidden = false
     }
 
-    private func updateLPMItem() {
-        let enabled = ProcessInfo.processInfo.isLowPowerModeEnabled
-        lpmItem.state = enabled ? .on : .off
-        if Sandbox.isEnabled {
-            // We can read the state but the toggle (via pmset shell-out) is
-            // blocked. Disable the menu item with a tooltip explaining why.
-            lpmItem.title = enabled ? "Low Power Mode: on  (toggle requires non-sandboxed build)"
-                                     : "Low Power Mode: off  (toggle requires non-sandboxed build)"
-            lpmItem.target = nil
-            lpmItem.action = nil
-            lpmItem.toolTip = "Sandboxed builds can't shell out to pmset. Open Battery Settings to toggle."
-        } else {
-            lpmItem.title = enabled ? L("Low Power Mode (on — click to disable)")
-                                     : L("Low Power Mode (off — click to enable)")
-            lpmItem.target = self
-            lpmItem.action = #selector(toggleLowPowerMode)
-        }
-        lpmItem.isHidden = false
-    }
-
-    @objc private func toggleLowPowerMode() {
-        let target = !ProcessInfo.processInfo.isLowPowerModeEnabled
-        let result = LPMController.setEnabled(target)
-        if !result.success {
-            let alert = NSAlert()
-            alert.messageText = "Couldn't toggle Low Power Mode"
-            alert.informativeText = result.message
-            alert.alertStyle = .warning
-            alert.runModal()
-        }
-        // Refresh so the new state reflects in the menu.
-        refresh()
-    }
-
-    private func updateEnergyMenu() {
-        let submenu = NSMenu(title: "Apps using significant energy")
-
-        // Sandboxed builds can't enumerate other processes — skip sampling and
-        // tell the user honestly.
-        guard !Sandbox.isEnabled else {
-            let item = NSMenuItem(title: "  Unavailable in sandboxed build",
-                                  action: nil, keyEquivalent: "")
-            item.isEnabled = false
-            submenu.addItem(item)
-            energyMenuItem.submenu = submenu
-            return
-        }
-
-        let entries = energyMonitor.sample()
-        let header = NSMenuItem(title: "  Top energy consumers (last refresh)", action: nil, keyEquivalent: "")
-        header.isEnabled = false
-        header.attributedTitle = NSAttributedString(
-            string: "  Top energy consumers (last refresh)",
-            attributes: [.font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
-                         .foregroundColor: NSColor.secondaryLabelColor]
-        )
-        submenu.addItem(header)
-
-        if entries.isEmpty {
-            let item = NSMenuItem(title: "  (sampling…)", action: nil, keyEquivalent: "")
-            item.isEnabled = false
-            submenu.addItem(item)
-        } else {
-            for entry in entries.prefix(15) {
-                addMonoItem(submenu,
-                            String(format: "  %5.1f  %5.1f%% CPU   %@",
-                                   entry.energyImpact, entry.cpuPercent, entry.name))
-            }
-        }
-        energyMenuItem.submenu = submenu
-    }
-
-    // Rolling charge-rate calculation. Sample current %, retain only the last
-    // 5 minutes' worth, slope a line through them, scale to %/hr.
-    private func updateChargeSpeedItem(battery: Battery?) {
-        let now = Date()
-        capacitySamples.removeAll { now.timeIntervalSince($0.0) > Self.chargeSpeedSampleSeconds }
-
-        guard let battery, let pct = battery.capacityPercent else {
-            chargeSpeedItem.isHidden = true
-            return
-        }
-        if capacitySamples.last?.1 != pct {
-            capacitySamples.append((now, pct))
-        }
-
-        // Only show while plugged in AND charging (negative rates while
-        // discharging are covered by time-to-empty in the battery line).
-        guard battery.isCharging,
-              capacitySamples.count >= 2,
-              let first = capacitySamples.first, let last = capacitySamples.last else {
-            chargeSpeedItem.isHidden = true
-            return
-        }
-        let dt = last.0.timeIntervalSince(first.0)
-        guard dt > 30 else {                            // need at least 30 s of signal
-            chargeSpeedItem.isHidden = true
-            return
-        }
-        let dPct = Double(last.1 - first.1)
-        let rate = dPct * 3600.0 / dt
-        chargeSpeedItem.title = String(format: "Charging speed: %+.1f%%/hr", rate)
-        chargeSpeedItem.isHidden = false
-    }
 
     // Instantaneous adapter+cable+regulator efficiency, derived from
     // PowerTelemetryData.AdapterEfficiencyLoss / SystemPowerIn.
@@ -1702,171 +1100,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let efficiency = max(0.0, min(100.0,
             Double(inMw - lossMw) / Double(inMw) * 100.0))
-        efficiencyItem.title = String(format: "Efficiency: %.1f%% (%.1f W in → %.1f W loss)",
-                                      efficiency,
+        efficiencyItem.title = String(format: "%.1f W in → %.1f W loss (%.1f%% efficiency)",
                                       Double(inMw) / 1000.0,
-                                      Double(lossMw) / 1000.0)
+                                      Double(lossMw) / 1000.0,
+                                      efficiency)
         efficiencyItem.isHidden = false
     }
 
-    // Detect plug-in / unplug edges, then keep running min/max watt observations
-    // and snapshot session-start state for the elapsed-time + energy display.
-    private func trackSession(adapter: [String: Any]?, battery: Battery?, asb: [String: Any]?) {
-        let nowWatts = adapter?[kIOPSPowerAdapterWattsKey] as? Int ?? 0
-        let wasConnected = previousAdapterWatts > 0
-        let isConnected = nowWatts > 0
 
-        if isConnected && !wasConnected {
-            // Plug-in edge: snapshot start state and record event.
-            sessionStart = Date()
-            sessionStartPct = battery?.capacityPercent
-            sessionStartEnergyMwh = (asb?[Self.powerTelemetryKey] as? [String: Any])?["AccumulatedWallEnergyEstimate"] as? Int
-            sessionMaxWatts = nowWatts
-            recordPlugEvent(kind: "plug", adapter: adapter, battery: battery)
-        } else if !isConnected && wasConnected {
-            // Unplug edge: record event, then clear session state.
-            recordPlugEvent(kind: "unplug", adapter: adapter, battery: battery,
-                            adapterWattsOverride: previousAdapterWatts)
-            sessionStart = nil
-            sessionStartPct = nil
-            sessionStartEnergyMwh = nil
-            sessionMaxWatts = 0
-        }
-
-        if isConnected {
-            sessionMaxWatts = max(sessionMaxWatts, nowWatts)
-        }
-        previousAdapterWatts = nowWatts
-    }
-
-    private func recordPlugEvent(kind: String,
-                                 adapter: [String: Any]?,
-                                 battery: Battery?,
-                                 adapterWattsOverride: Int? = nil) {
-        let watts = adapterWattsOverride
-                    ?? (adapter?[kIOPSPowerAdapterWattsKey] as? Int)
-                    ?? 0
-        let tier = adapter?[Self.adapterPowerTierKey] as? Int
-        let family = adapter?[kIOPSPowerAdapterFamilyKey] as? UInt64
-        let event = PlugEventLog.Event(
-            at: Date(), kind: kind, watts: watts, tier: tier,
-            familyCode: family,
-            batteryPercent: battery?.capacityPercent
-        )
-        plugLog.events.insert(event, at: 0)
-        if plugLog.events.count > 100 {
-            plugLog.events = Array(plugLog.events.prefix(100))
-        }
-        Storage.shared.save(plugLog, to: "plug-events.json")
-
-        // Per-adapter history bookkeeping (only on plug-in).
-        if kind == "plug", let family, watts > 0 {
-            let key = String(format: "0x%016llX", family)
-            var entry = adapterHistory.adapters[key] ?? AdapterHistory.Entry(
-                watts: watts, firstSeen: Date(), lastSeen: Date(),
-                sessions: 0, lifetimeWh: 0, lastTier: tier
-            )
-            entry.watts = watts
-            entry.lastSeen = Date()
-            entry.sessions += 1
-            entry.lastTier = tier
-            adapterHistory.adapters[key] = entry
-            Storage.shared.save(adapterHistory, to: "adapters.json")
-        }
-
-        ActivityLog.shared.append(
-            "\(kind) watts=\(watts) tier=\(tier?.description ?? "?") "
-            + "family=\(family.map { String(format: "0x%016llX", $0) } ?? "?") "
-            + "battery=\(battery?.capacityPercent?.description ?? "?")%"
-        )
-
-        if kind == "unplug", notifyOnUnplug {
-            postNotification(title: "Unplugged",
-                             body: "Now on battery — \(battery?.capacityPercent.map { "\($0)%" } ?? "unknown %")",
-                             identifier: "ampere.unplug.\(Int(Date().timeIntervalSince1970))")
-        }
-
-    }
-
-    // MARK: - Persisted aggregates
-
-    private func trackPersistedAggregates(adapter: [String: Any]?, asb: [String: Any]?) {
-        let now = Date()
-        let watts = adapter?[kIOPSPowerAdapterWattsKey] as? Int ?? 0
-        let connected = watts > 0
-
-        if let last = lastRefreshAt {
-            let dt = now.timeIntervalSince(last)
-            // Guard against suspend/wake jumps — skip anything > 60s.
-            if dt > 0, dt < 60 {
-                if connected {
-                    lifetime.totalPluggedInSeconds += dt
-                } else {
-                    lifetime.totalUnpluggedSeconds += dt
-                }
-            }
-        }
-        lastRefreshAt = now
-
-        if watts > lifetime.lifetimeMaxWatts {
-            lifetime.lifetimeMaxWatts = watts
-        }
-
-        // Daily energy: accumulate deltas of AccumulatedWallEnergyEstimate (mWh).
-        if let pt = asb?[Self.powerTelemetryKey] as? [String: Any],
-           let nowMwh = pt["AccumulatedWallEnergyEstimate"] as? Int {
-            let today = todayString()
-            if dailyEnergy.today.date != today {
-                if !dailyEnergy.today.date.isEmpty {
-                    dailyEnergy.history.insert(dailyEnergy.today, at: 0)
-                    if dailyEnergy.history.count > 90 {
-                        dailyEnergy.history = Array(dailyEnergy.history.prefix(90))
-                    }
-                }
-                dailyEnergy.today = DailyEnergy.Day(date: today, wh: 0)
-            }
-            if let prev = lastWallEnergyMwh, nowMwh > prev {
-                let deltaWh = Double(nowMwh - prev) / 1000.0
-                // Sanity cap: real-world max is ~150W for a few seconds = ~0.4 Wh.
-                if deltaWh < 100 {
-                    dailyEnergy.today.wh += deltaWh
-                    // Attribute to currently-plugged adapter, if any.
-                    if connected,
-                       let family = adapter?[kIOPSPowerAdapterFamilyKey] as? UInt64 {
-                        let key = String(format: "0x%016llX", family)
-                        if var entry = adapterHistory.adapters[key] {
-                            entry.lifetimeWh += deltaWh
-                            adapterHistory.adapters[key] = entry
-                            Storage.shared.save(adapterHistory, to: "adapters.json")
-                        }
-                    }
-                }
-            }
-            lastWallEnergyMwh = nowMwh
-        }
-
-        Storage.shared.save(lifetime, to: "lifetime.json")
-        Storage.shared.save(dailyEnergy, to: "daily-energy.json")
-    }
-
-    private func updateLifetimeItems() {
-        let todayWh = dailyEnergy.today.wh
-        let weekWh = dailyEnergy.today.wh +
-                     dailyEnergy.history.prefix(6).map(\.wh).reduce(0, +)
-        todayItem.title = String(format: "Today: %.1f Wh   ·   7-day: %.1f Wh", todayWh, weekWh)
-
-        let pluggedH = lifetime.totalPluggedInSeconds / 3600.0
-        let unpluggedH = lifetime.totalUnpluggedSeconds / 3600.0
-        let totalH = pluggedH + unpluggedH
-        if totalH > 0.1 {
-            let pct = pluggedH / totalH * 100.0
-            lifetimeItem.title = String(format: "Lifetime: %.0fh plugged / %.0fh unplugged (%.0f%%) · peak %d W",
-                                        pluggedH, unpluggedH, pct, lifetime.lifetimeMaxWatts)
-        } else {
-            lifetimeItem.title = "Lifetime: collecting…"
-        }
-    }
-
+    // Stable history key for an adapter, preferring the most specific
+    // identifier available. Apple chargers expose FamilyCode; most third-party
+    // USB-PD bricks publish VendorID/ProductID via AppleSmartBattery.FedDetails
     private func applyMenuBarTemplate(_ template: String,
                                       adapter: [String: Any]?,
                                       battery: Battery?) -> String {
@@ -1919,34 +1163,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         launchAtLoginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
-    }
-
-    private func updateSessionItem(battery: Battery?, asb: [String: Any]?) {
-        guard let start = sessionStart else {
-            sessionItem.isHidden = true
-            return
-        }
-        var parts: [String] = []
-        let elapsed = Int(Date().timeIntervalSince(start) / 60.0)
-        parts.append("Charging for \(formatMinutes(max(elapsed, 0)))")
-        if let endPct = battery?.capacityPercent, let startPct = sessionStartPct {
-            let delta = endPct - startPct
-            if delta != 0 {
-                parts.append("\(delta >= 0 ? "+" : "")\(delta)%")
-            }
-        }
-        if let startMwh = sessionStartEnergyMwh,
-           let pt = asb?[Self.powerTelemetryKey] as? [String: Any],
-           let nowMwh = pt["AccumulatedWallEnergyEstimate"] as? Int,
-           nowMwh > startMwh {
-            let wh = Double(nowMwh - startMwh) / 1000.0
-            parts.append(String(format: "%.1f Wh", wh))
-        }
-        if sessionMaxWatts > 0 {
-            parts.append("peak \(sessionMaxWatts) W")
-        }
-        sessionItem.title = "Session: " + parts.joined(separator: ", ")
-        sessionItem.isHidden = false
     }
 
     private func updateCellImbalanceItem(asb: [String: Any]?) {
@@ -2066,78 +1282,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             parts.append("\(formatMinutes(mins)) remaining")
         }
         statusItem.button?.toolTip = parts.isEmpty ? "Ampere" : "Ampere — " + parts.joined(separator: ", ")
-    }
-
-    private func updatePDSpecItem(_ asb: [String: Any]?) {
-        // FedDetails is an array of per-port USB-PD state. The active port is
-        // the one with FedExternalConnected == 1; its FedPdSpecRevision tells
-        // us which PD spec version negotiated this contract.
-        guard let asb,
-              let fedDetails = asb[Self.fedDetailsKey] as? [[String: Any]] else {
-            pdSpecItem.isHidden = true
-            return
-        }
-        let active = fedDetails.first { ($0[Self.fedExternalConnectedKey] as? Int) == 1 }
-        guard let active, let rev = active[Self.fedPdSpecRevisionKey] as? Int else {
-            pdSpecItem.isHidden = true
-            return
-        }
-        let revString: String
-        switch rev {
-        case 0: revString = "PD 1.0"
-        case 1: revString = "PD 2.0"
-        case 2: revString = "PD 3.0"
-        case 3: revString = "PD 3.1 (EPR)"
-        default: revString = "PD rev \(rev)"
-        }
-        pdSpecItem.title = "USB-PD spec: \(revString)"
-        pdSpecItem.isHidden = false
-    }
-
-    private func updateHealthItem(_ asb: [String: Any]?, _ battery: Battery? = nil) {
-        guard let asb else {
-            healthItem.title = "Health: —"
-            return
-        }
-        var parts: [String] = []
-
-        // Condition first, since it's the user-facing summary that matches what
-        // System Settings shows ("Normal" / "Service Recommended").
-        if let condition = battery?.healthCondition, !condition.isEmpty {
-            parts.append(condition)
-        } else if let h = battery?.health {
-            // No fine-grained condition string — fall back to coarse health bucket.
-            switch h {
-            case "Good": parts.append("Normal")
-            case "Fair": parts.append("Service Recommended")
-            case "Poor": parts.append("Replace Soon")
-            default:     parts.append(h)
-            }
-        }
-
-        // BatteryData.AverageTemperature is in tenths of a degree Celsius.
-        if let bd = asb[Self.batteryDataKey] as? [String: Any],
-           let tempTenths = bd[Self.avgTempKey] as? Int {
-            parts.append(String(format: "%.1f°C", Double(tempTenths) / 10.0))
-        }
-        if let cycles = asb[Self.cycleCountKey] as? Int {
-            parts.append("\(cycles) cycle\(cycles == 1 ? "" : "s")")
-        }
-        // On Apple Silicon, MaxCapacity is normalized to a 0–100 health %.
-        // (Pre-Apple-Silicon Macs reported mAh here — accept either.)
-        if let maxCap = asb[Self.maxCapacityKey] as? Int {
-            if maxCap <= 100 {
-                parts.append("\(maxCap)% capacity")
-            } else if let design = asb[Self.designCapacityKey] as? Int, design > 0 {
-                let pct = Int(round(Double(maxCap) / Double(design) * 100.0))
-                parts.append("\(pct)% capacity")
-            }
-        }
-        if parts.isEmpty {
-            healthItem.title = "Health: —"
-        } else {
-            healthItem.title = "Health: " + parts.joined(separator: ", ")
-        }
     }
 
     // MARK: - USB bus-powered peripheral draw
@@ -2394,9 +1538,74 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Helpers
 
+    private final class InfoRowView: NSView {
+        private static let horizontalPadding: CGFloat = 14
+        private static let rowHeight: CGFloat = 24
+        private static let topInset: CGFloat = 5
+        private let label = NSTextField(labelWithString: "")
+        private var titleObs: NSKeyValueObservation?
+        private var attrObs: NSKeyValueObservation?
+
+        init(item: NSMenuItem) {
+            super.init(frame: NSRect(x: 0, y: 0, width: 240, height: Self.rowHeight))
+            autoresizingMask = [.width]
+            addSubview(label)
+            label.font = NSFont.menuFont(ofSize: 0)
+            label.textColor = .labelColor
+            label.lineBreakMode = .byTruncatingTail
+            label.isBordered = false
+            label.drawsBackground = false
+            label.isEditable = false
+            label.isSelectable = false
+            label.autoresizingMask = [.width]
+            relayout()
+
+            let apply = { [weak self, weak item] in
+                guard let self, let item else { return }
+                if let attr = item.attributedTitle {
+                    self.label.attributedStringValue = attr
+                } else {
+                    self.label.stringValue = item.title
+                }
+                self.relayout()
+                self.invalidateIntrinsicContentSize()
+            }
+            apply()
+            titleObs = item.observe(\.title) { _, _ in apply() }
+            attrObs = item.observe(\.attributedTitle) { _, _ in apply() }
+        }
+
+        required init?(coder: NSCoder) { fatalError() }
+
+        override var intrinsicContentSize: NSSize {
+            let labelWidth = ceil(label.intrinsicContentSize.width)
+            return NSSize(width: labelWidth + Self.horizontalPadding * 2,
+                          height: Self.rowHeight)
+        }
+
+        override func layout() {
+            super.layout()
+            relayout()
+        }
+
+        private func relayout() {
+            let labelHeight = Self.rowHeight - Self.topInset
+            label.frame = NSRect(x: Self.horizontalPadding,
+                                 y: 0,
+                                 width: max(0, bounds.width - Self.horizontalPadding * 2),
+                                 height: labelHeight)
+        }
+    }
+
+    // Read-only menu rows. NSMenuItem with a custom view renders at full
+    // labelColor (no disabled-state dimming) and gets no hover highlight,
+    // since the menu lets the view dictate drawing. The view KVO-observes
+    // the item's title / attributedTitle so existing `item.title = …` and
+    // `item.attributedTitle = …` setters keep working unchanged.
     private func makeInfoItem() -> NSMenuItem {
         let item = NSMenuItem(title: "—", action: nil, keyEquivalent: "")
         item.isEnabled = false
+        item.view = InfoRowView(item: item)
         return item
     }
 
@@ -2404,6 +1613,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         item.isEnabled = false
         item.isHidden = true
+        item.view = InfoRowView(item: item)
         return item
     }
 
@@ -2414,3 +1624,54 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return m == 0 ? "\(h) h" : "\(h) h \(m) m"
     }
 }
+
+extension AppDelegate: NSTableViewDataSource, NSTableViewDelegate {
+    func numberOfRows(in tableView: NSTableView) -> Int {
+        switch tableView.identifier?.rawValue {
+        case "ports":      return portsRows.count
+        case "pdProfiles": return pdProfilesRows.count
+        default:           return 0
+        }
+    }
+
+    func tableView(_ tableView: NSTableView,
+                   viewFor tableColumn: NSTableColumn?,
+                   row: Int) -> NSView? {
+        guard let colId = tableColumn?.identifier.rawValue else { return nil }
+        let value = stringValue(table: tableView, column: colId, row: row)
+        let cell = NSTextField(labelWithString: value)
+        cell.font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        cell.lineBreakMode = .byTruncatingTail
+        cell.isBordered = false
+        cell.drawsBackground = false
+        return cell
+    }
+
+    private func stringValue(table: NSTableView, column: String, row: Int) -> String {
+        switch table.identifier?.rawValue {
+        case "ports":
+            guard row < portsRows.count else { return "" }
+            let p = portsRows[row]
+            switch column {
+            case "active": return p.isActiveCharging ? "⚡" : ""
+            case "label":  return portLabel(p, ports: portsRows)
+            case "class":  return p.className
+            default:       return ""
+            }
+        case "pdProfiles":
+            guard row < pdProfilesRows.count else { return "" }
+            let p = pdProfilesRows[row]
+            switch column {
+            case "active": return p.active ? "⚡" : ""
+            case "idx":    return "\(p.index + 1)"
+            case "v":      return String(format: "%.1f V", Double(p.mv) / 1000.0)
+            case "a":      return String(format: "%.2f A", Double(p.ma) / 1000.0)
+            case "w":      return "\(p.watts) W"
+            default:       return ""
+            }
+        default:
+            return ""
+        }
+    }
+}
+
