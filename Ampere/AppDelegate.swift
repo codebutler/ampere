@@ -2334,7 +2334,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return ports.enumerated().map { idx, p in
             PortInfo(description: p.description,
                      className: p.className,
-                     portNum: p.portNum,
+                     // Fall back to enumeration order when neither PortNum nor
+                     // the @N suffix were available, so we still produce a
+                     // stable per-launch label when multiple ports share a
+                     // description.
+                     portNum: p.portNum ?? idx,
                      isActiveCharging: idx == activeIndex)
         }
     }
