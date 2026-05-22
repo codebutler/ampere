@@ -1,0 +1,45 @@
+/* English base translations for Ampere. These are also the lookup keys —
+   the L() helper passes the English string straight to NSLocalizedString,
+   so en.lproj is technically optional for English. It exists as the
+   canonical seed for additional languages: copy this file to e.g.
+   de.lproj/Localizable.strings and translate the right-hand sides. */
+
+"Not Charging" = "Not Charging";
+"Charging" = "Charging";
+
+/* Menu items */
+"Open Battery Settings…" = "Open Battery Settings…";
+"Hide system Battery menu…" = "Hide system Battery menu…";
+"Open Inspector Window" = "Open Inspector Window";
+"About Ampere" = "About Ampere";
+"Quit Ampere" = "Quit Ampere";
+"Launch Ampere at Login" = "Launch Ampere at Login";
+"Show percentage in menu bar" = "Show percentage in menu bar";
+"Set electricity cost…" = "Set electricity cost…";
+"Notify on slow charger" = "Notify on slow charger";
+"Notify when fully charged" = "Notify when fully charged";
+"Notify when unplugged" = "Notify when unplugged";
+
+/* Submenu titles */
+"Recent plug events" = "Recent plug events";
+"Known adapters" = "Known adapters";
+"All ports" = "All ports";
+"Apps using significant energy" = "Apps using significant energy";
+
+/* Telemetry */
+"Share anonymous adapter data" = "Share anonymous adapter data";
+"Set telemetry endpoint…" = "Set telemetry endpoint…";
+"Preview telemetry payload…" = "Preview telemetry payload…";
+
+/* Status warnings */
+"⚠︎ Slow Charger" = "⚠︎ Slow Charger";
+"⚠︎ Drawing from battery — adapter underpowered" = "⚠︎ Drawing from battery — adapter underpowered";
+"⚠︎ Cell voltage imbalance detected" = "⚠︎ Cell voltage imbalance detected";
+"Charging on hold (Optimized Battery Charging)" = "Charging on hold (Optimized Battery Charging)";
+
+/* LPM */
+"Low Power Mode (on — click to disable)" = "Low Power Mode (on — click to disable)";
+"Low Power Mode (off — click to enable)" = "Low Power Mode (off — click to enable)";
+
+/* Onboarding */
+"Welcome to Ampere" = "Welcome to Ampere";

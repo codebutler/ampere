@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE dictionary SYSTEM "file://localhost/System/Library/DTDs/sdef.dtd">
+<dictionary title="Ampere Terminology">
+
+    <suite name="Standard Suite" code="????">
+        <cocoa name="NSCoreSuite"/>
+        <class name="application" code="capp"
+               description="The Ampere application.">
+            <cocoa class="NSApplication"/>
+
+            <property name="wattage" code="aWtg" type="integer" access="r"
+                      description="Current charging wattage in W, 0 if not charging."/>
+
+            <property name="battery percent" code="aBpc" type="integer" access="r"
+                      description="Current battery percentage (0–100), or -1 if unknown."/>
+
+            <property name="is slow charger" code="aSlw" type="boolean" access="r"
+                      description="True when macOS has classified the adapter as tier 1."/>
+
+            <property name="power source" code="aSrc" type="text" access="r"
+                      description="One of: AC, Battery, UPS."/>
+        </class>
+    </suite>
+
+</dictionary>

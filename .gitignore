@@ -1,1 +1,12 @@
+# Xcode user state
 **/xcuserdata/
+
+# Claude Code session state
+.claude/
+
+# Build output
+build/
+DerivedData/
+
+# macOS junk
+.DS_Store

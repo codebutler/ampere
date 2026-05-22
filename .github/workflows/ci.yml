@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Workflow uses only static commands and no event-payload interpolation in run
+# blocks, so no command-injection risk from issue/PR titles, commit messages, etc.
+
+jobs:
+  build:
+    name: Build
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Type-check Swift sources
+        run: |
+          xcrun --sdk macosx swiftc -typecheck -parse-as-library \
+            -target arm64-apple-macos12 \
+            Ampere/AppDelegate.swift
+
+      - name: Run parsing tests
+        run: xcrun --sdk macosx swift tools/run-tests.swift
+
+      - name: Lint plists
+        run: |
+          plutil -lint Ampere.xcodeproj/project.pbxproj
+          plutil -lint Ampere/Ampere.entitlements
+
+      - name: Build (Debug, no signing)
+        run: |
+          xcodebuild \
+            -project Ampere.xcodeproj \
+            -scheme Ampere \
+            -configuration Debug \
+            -destination 'platform=macOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+
+      - name: Build (Release, no signing)
+        run: |
+          xcodebuild \
+            -project Ampere.xcodeproj \
+            -scheme Ampere \
+            -configuration Release \
+            -destination 'platform=macOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build

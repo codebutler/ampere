@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!--
+        Ampere ships as a Developer-ID-signed app, not a Mac App Store app.
+        We intentionally do NOT enable com.apple.security.app-sandbox so the
+        app can read per-process energy via proc_pid_rusage, open AppleSMC for
+        instant battery amperage, and shell out to pmset (via admin prompt)
+        for the Low Power Mode toggle. See docs/RE_NOTES.md for the rationale.
+
+        Hardened Runtime stays on (ENABLE_HARDENED_RUNTIME = YES in pbxproj).
+        That's what notarization requires; sandbox is independent.
+    -->
+</dict>
+</plist>
