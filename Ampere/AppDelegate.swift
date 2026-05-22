@@ -29,7 +29,7 @@ private func proc_pidpath(_ pid: Int32,
 
 @_silgen_name("proc_pid_rusage")
 private func proc_pid_rusage(_ pid: Int32, _ flavor: Int32,
-                             _ buffer: UnsafeMutablePointer<rusage_info_t?>) -> Int32
+                             _ buffer: UnsafeMutableRawPointer) -> Int32
 
 // rusage_info_v4 layout (libproc.h). Newer macOS has v6 with ri_energy directly
 // but v4 has enough for an Activity-Monitor-style impact score. Treat the
@@ -354,14 +354,11 @@ private final class EnergyMonitor {
         var newWakeups: [Int32: UInt64] = [:]
 
         for pid in pids {
-            var rusagePtr: rusage_info_t? = nil
-            let kr = proc_pid_rusage(pid, RUSAGE_INFO_V4, &rusagePtr)
-            // proc_pid_rusage returns 0 on success, sets out to an opaque pointer.
-            // For our purposes, when allowed, the kernel fills the data through
-            // it as a struct rusage_info_v4. We rebind through a raw pointer.
+            var info = RUsageInfoV4()
+            let kr = withUnsafeMutablePointer(to: &info) {
+                proc_pid_rusage(pid, RUSAGE_INFO_V4, $0)
+            }
             if kr != 0 { continue }
-            guard let raw = rusagePtr else { continue }
-            let info = UnsafeRawPointer(raw).load(as: RUsageInfoV4.self)
 
             let cpu = info.ri_user_time &+ info.ri_system_time
             let wakeups = info.ri_pkg_idle_wkups &+ info.ri_interrupt_wkups
