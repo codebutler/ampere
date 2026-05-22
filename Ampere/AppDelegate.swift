@@ -694,7 +694,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var drainingItem: NSMenuItem!
     private var lpmItem: NSMenuItem!
     private var obcPausedItem: NSMenuItem!
-    private var debugMenuItem: NSMenuItem!
     private var chargeSpeedItem: NSMenuItem!
     private var efficiencyItem: NSMenuItem!
     private var cellImbalanceItem: NSMenuItem!
@@ -745,7 +744,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var notifySlowChargerItem: NSMenuItem!
     private var notifyFullItem: NSMenuItem!
     private var notifyUnplugItem: NSMenuItem!
-    private var portsMenuItem: NSMenuItem!
     private var portItem: NSMenuItem!   // shows active charging port in main menu
     private var usbDrawItem: NSMenuItem!
 
@@ -784,9 +782,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var wattageSamples: [Int] = []
     private static let sparklineSampleCap = 60
 
-    // Inspector window (NSTextView with pretty JSON of everything).
-    private var inspectorWindowController: NSWindowController?
-    private var inspectorTextView: NSTextView?
+    // Debug window — single tabbed window that consolidates Inspector,
+    // Debug dump, Recent plug events, and All ports.
+    private var debugWindowController: NSWindowController?
+    private var debugInspectorTextView: NSTextView?
+    private var debugDumpTextView: NSTextView?
+    private var debugPlugEventsTextView: NSTextView?
+    private var debugPortsTextView: NSTextView?
 
     // Animated charging icon (subtle pulse via opacity toggle).
     private var iconPulseTimer: Timer?
@@ -805,7 +807,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var todayItem: NSMenuItem!
     private var lifetimeItem: NSMenuItem!
     private var launchAtLoginItem: NSMenuItem!
-    private var historyMenuItem: NSMenuItem!
 
     static func main() {
         // Without a storyboard/nib, NSApplicationMain has no way to find the delegate.
@@ -827,6 +828,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         pdSpecItem = makeInfoItem()
         healthItem = makeInfoItem()
         slowChargerItem = makeWarningItem("⚠︎ Slow Charger")
+        slowChargerItem.attributedTitle = NSAttributedString(
+            string: "⚠︎ Slow Charger",
+            attributes: [.foregroundColor: NSColor.systemOrange]
+        )
         drainingItem = makeWarningItem("⚠︎ Drawing from battery — adapter underpowered")
         lpmItem = NSMenuItem(title: "Low Power Mode",
                              action: #selector(toggleLowPowerMode),
@@ -846,8 +851,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                                        action: #selector(toggleLaunchAtLogin),
                                        keyEquivalent: "")
         launchAtLoginItem.target = self
-        debugMenuItem = NSMenuItem(title: "Debug", action: nil, keyEquivalent: "")
-        historyMenuItem = NSMenuItem(title: L("Recent plug events"), action: nil, keyEquivalent: "")
         adaptersMenuItem = NSMenuItem(title: L("Known adapters"), action: nil, keyEquivalent: "")
         notifySlowChargerItem = NSMenuItem(title: L("Notify on slow charger"),
                                            action: #selector(toggleNotify(_:)),
@@ -864,7 +867,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                                       keyEquivalent: "")
         notifyUnplugItem.target = self
         notifyUnplugItem.tag = 3
-        portsMenuItem = NSMenuItem(title: L("All ports"), action: nil, keyEquivalent: "")
         portItem = makeInfoItem(); portItem.isHidden = true
         usbDrawItem = makeInfoItem(); usbDrawItem.isHidden = true
         showPercentageItem = NSMenuItem(title: L("Show percentage in menu bar"),
@@ -917,15 +919,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: L("Hide system Battery menu…"),
                      action: #selector(openControlCenterSettings),
                      keyEquivalent: "")
-        menu.addItem(historyMenuItem)
         menu.addItem(adaptersMenuItem)
-        menu.addItem(portsMenuItem)
         menu.addItem(energyMenuItem)
         menu.addItem(showPercentageItem)
         menu.addItem(setCostItem)
-        menu.addItem(debugMenuItem)
-        menu.addItem(withTitle: L("Open Inspector Window"),
-                     action: #selector(toggleInspectorWindow),
+        menu.addItem(withTitle: L("Open Debug Window…"),
+                     action: #selector(toggleDebugWindow),
                      keyEquivalent: "i")
         menu.addItem(NSMenuItem.separator())
         menu.addItem(withTitle: L("About Ampere"),
@@ -1030,14 +1029,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         checkNotificationTriggers(adapter: adapter, battery: battery)
         let ports = enumeratePorts(asb: asb)
         updatePortItem(ports: ports)
-        updatePortsMenu(ports: ports)
         updateUsbDrawItem(battery: battery)
         updateEnergyMenu()
-        updateHistoryMenu()
         updateAdaptersMenu()
-        updateDebugMenu(adapter: adapter, asb: asb)
         updateSparkline(adapter: adapter)
-        updateInspectorWindow(adapter: adapter, asb: asb)
+        updateDebugWindow(adapter: adapter, asb: asb, ports: ports)
         updateIconPulse(adapter: adapter, battery: battery)
         updateTooltip(adapter: adapter, battery: battery)
     }
@@ -1078,22 +1074,46 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc private func toggleInspectorWindow() {
-        if let wc = inspectorWindowController {
+    @objc private func toggleDebugWindow() {
+        if let wc = debugWindowController {
             wc.window?.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
         }
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 720, height: 520),
+            contentRect: NSRect(x: 0, y: 0, width: 760, height: 560),
             styleMask: [.titled, .closable, .resizable, .miniaturizable],
             backing: .buffered,
             defer: false
         )
-        window.title = "Ampere — Inspector"
+        window.title = "Ampere — Debug"
         window.isReleasedWhenClosed = false
 
-        let scroll = NSScrollView(frame: window.contentView!.bounds)
+        let tabView = NSTabView(frame: window.contentView!.bounds)
+        tabView.autoresizingMask = [.width, .height]
+
+        debugInspectorTextView = Self.addTab(to: tabView, label: "Inspector")
+        debugDumpTextView      = Self.addTab(to: tabView, label: "Debug")
+        debugPlugEventsTextView = Self.addTab(to: tabView, label: "Recent plug events")
+        debugPortsTextView      = Self.addTab(to: tabView, label: "Ports")
+
+        window.contentView?.addSubview(tabView)
+
+        let wc = NSWindowController(window: window)
+        debugWindowController = wc
+        wc.window?.center()
+        wc.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        refresh()
+    }
+
+    private static func addTab(to tabView: NSTabView, label: String) -> NSTextView {
+        let item = NSTabViewItem(identifier: label)
+        item.label = label
+        let container = NSView(frame: tabView.bounds)
+        container.autoresizingMask = [.width, .height]
+
+        let scroll = NSScrollView(frame: container.bounds)
         scroll.autoresizingMask = [.width, .height]
         scroll.hasVerticalScroller = true
         scroll.hasHorizontalScroller = true
@@ -1105,29 +1125,170 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         textView.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
         textView.textContainerInset = NSSize(width: 8, height: 8)
         scroll.documentView = textView
-        window.contentView?.addSubview(scroll)
-        inspectorTextView = textView
 
-        let wc = NSWindowController(window: window)
-        inspectorWindowController = wc
-        wc.window?.center()
-        wc.window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-        refresh()
+        container.addSubview(scroll)
+        item.view = container
+        tabView.addTabViewItem(item)
+        return textView
     }
 
-    private func updateInspectorWindow(adapter: [String: Any]?, asb: [String: Any]?) {
-        guard let tv = inspectorTextView, inspectorWindowController?.window?.isVisible == true else { return }
+    private func updateDebugWindow(adapter: [String: Any]?,
+                                   asb: [String: Any]?,
+                                   ports: [PortInfo]) {
+        guard debugWindowController?.window?.isVisible == true else { return }
+        debugInspectorTextView?.string  = buildInspectorJSON(adapter: adapter, asb: asb)
+        debugDumpTextView?.string       = buildDebugDump(adapter: adapter, asb: asb)
+        debugPlugEventsTextView?.string = buildPlugEventsText()
+        debugPortsTextView?.string      = buildPortsText(ports: ports)
+    }
+
+    private func buildInspectorJSON(adapter: [String: Any]?, asb: [String: Any]?) -> String {
         let combined: [String: Any] = [
             "AdapterDetails": sanitize(adapter ?? [:]),
             "AppleSmartBattery": sanitize(asb ?? [:]),
         ]
-        if let data = try? JSONSerialization.data(
+        guard let data = try? JSONSerialization.data(
                 withJSONObject: combined,
                 options: [.prettyPrinted, .sortedKeys]),
-           let json = String(data: data, encoding: .utf8) {
-            tv.string = json
+              let json = String(data: data, encoding: .utf8) else { return "" }
+        return json
+    }
+
+    private func buildDebugDump(adapter: [String: Any]?, asb: [String: Any]?) -> String {
+        var out = "Decoded summary\n"
+        out += decodedSummaryText(adapter: adapter, asb: asb)
+        out += "\nAdapterDetails\n"
+        out += dictText(adapter)
+        out += "\nAppleSmartBattery\n"
+        out += dictText(asb)
+        return out
+    }
+
+    private func decodedSummaryText(adapter: [String: Any]?,
+                                    asb: [String: Any]?) -> String {
+        var lines: [String] = []
+
+        if let bd = asb?[Self.batteryDataKey] as? [String: Any] {
+            if let serial = bd[Self.serialKey] as? String, !serial.isEmpty {
+                lines.append("  Battery serial: \(serial)")
+            }
+            if let mfg = bd[Self.mfgDateKey] {
+                lines.append("  Manufacture date: \(decodeManufactureDate(mfg))")
+            }
+            if let cells = bd[Self.cellVoltageKey] as? [Int], !cells.isEmpty {
+                let voltsStr = cells.enumerated()
+                    .map { String(format: "C%d=%.3fV", $0.offset + 1, Double($0.element) / 1000.0) }
+                    .joined(separator: "  ")
+                lines.append("  Per-cell: \(voltsStr)")
+                if let lo = cells.min(), let hi = cells.max() {
+                    lines.append("  Imbalance: \(hi - lo) mV")
+                }
+            }
         }
+
+        if let pci = asb?[Self.portControllerInfoKey] as? [[String: Any]],
+           let active = pci.first(where: { ($0[Self.portMaxPowerKey] as? Int ?? 0) > 0 }),
+           let fw = active[Self.portFwVersionKey] as? Int {
+            let major = (fw >> 16) & 0xFFFF
+            let minor = (fw >> 8) & 0xFF
+            let patch = fw & 0xFF
+            lines.append("  Port controller FW: \(major).\(minor).\(patch) (0x\(String(fw, radix: 16)))")
+        }
+
+        if let asb,
+           let feds = asb[Self.fedDetailsKey] as? [[String: Any]],
+           let active = feds.first(where: { ($0[Self.fedExternalConnectedKey] as? Int) == 1 }) {
+            if let vid = active[Self.fedVendorIdKey] as? Int {
+                lines.append(String(format: "  Adapter VID: 0x%04X", vid))
+            }
+            if let pid = active[Self.fedProductIdKey] as? Int {
+                lines.append(String(format: "  Adapter PID: 0x%04X", pid))
+            }
+        }
+
+        if let adapter, let family = adapter[kIOPSPowerAdapterFamilyKey] as? UInt64 {
+            lines.append(String(format: "  FamilyCode: 0x%016llX", family))
+        }
+
+        if let smc = smcReader {
+            if let amp = smc.readInt16("B0AC") {
+                lines.append(String(format: "  Battery current (B0AC): %+d mA (%@)",
+                                    amp, amp >= 0 ? "charging" : "discharging"))
+            }
+            if let t = smc.readSP78("TB0T") {
+                lines.append(String(format: "  Battery temp (TB0T): %.2f°C", t))
+            }
+            if let t = smc.readSP78("Tp0T") {
+                lines.append(String(format: "  CPU prox temp (Tp0T): %.2f°C", t))
+            }
+            if let v = smc.readFlt("VP0R") {
+                lines.append(String(format: "  Wall voltage (VP0R): %.2f V", v))
+            }
+        } else {
+            lines.append("  SMC: unavailable (sandboxed build, or no AppleSMC)")
+        }
+
+        if let bd = asb?[Self.batteryDataKey] as? [String: Any] {
+            if let chemId = bd["ChemID"] as? Int {
+                lines.append("  Chemistry ID: \(chemId)")
+            }
+            if let algoId = bd["AlgoChemID"] as? Int, algoId != bd["ChemID"] as? Int {
+                lines.append("  Algo Chem ID: \(algoId)")
+            }
+            if let qmax = bd["Qmax"] as? [Int], !qmax.isEmpty {
+                let cells = qmax.enumerated()
+                    .map { "C\($0.offset + 1)=\($0.element)" }
+                    .joined(separator: " ")
+                lines.append("  Qmax (per cell): \(cells)")
+            }
+            if let dod = bd["PresentDOD"] as? [Int], !dod.isEmpty {
+                lines.append("  Present DOD: " + dod.map { String($0) }.joined(separator: ", "))
+            }
+            if let dod0 = bd["DOD0"] as? [Int], !dod0.isEmpty {
+                lines.append("  DOD₀: " + dod0.map { String($0) }.joined(separator: ", "))
+            }
+            if let passed = bd["PassedCharge"] as? Int {
+                lines.append("  Passed charge: \(passed) mAh")
+            }
+        }
+
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    private func dictText(_ dict: [String: Any]?) -> String {
+        guard let dict, !dict.isEmpty else { return "  (no data)\n" }
+        return dict.keys.sorted()
+            .map { "  \($0): \(formatDebugValue(dict[$0]!))" }
+            .joined(separator: "\n") + "\n"
+    }
+
+    private func buildPlugEventsText() -> String {
+        if plugLog.events.isEmpty { return "(no events recorded yet)\n" }
+        let df = DateFormatter()
+        df.dateFormat = "MMM d  HH:mm"
+        var lines: [String] = []
+        for event in plugLog.events.prefix(50) {
+            let when = df.string(from: event.at)
+            var bits = ["\(when)  \(event.kind == "plug" ? "▲ plug" : "▼ unplug")"]
+            if event.watts > 0 { bits.append("\(event.watts) W") }
+            if let pct = event.batteryPercent { bits.append("\(pct)%") }
+            if event.tier == 1 { bits.append("⚠︎ slow") }
+            lines.append(bits.joined(separator: "  ·  "))
+        }
+        if plugLog.events.count > 50 {
+            lines.append("+ \(plugLog.events.count - 50) older")
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    private func buildPortsText(ports: [PortInfo]) -> String {
+        if ports.isEmpty { return "(no ports detected)\n" }
+        return ports
+            .map { p in
+                let mark = p.isActiveCharging ? "⚡ " : "   "
+                return "\(mark)\(portLabel(p, ports: ports))   [\(p.className)]"
+            }
+            .joined(separator: "\n") + "\n"
     }
 
     @objc private func toggleShowPercentage() {
@@ -1160,30 +1321,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         adaptersMenuItem.submenu = submenu
-    }
-
-    private func updateHistoryMenu() {
-        let submenu = NSMenu(title: "Recent plug events")
-        if plugLog.events.isEmpty {
-            let item = NSMenuItem(title: "  (no events recorded yet)", action: nil, keyEquivalent: "")
-            item.isEnabled = false
-            submenu.addItem(item)
-        } else {
-            let df = DateFormatter()
-            df.dateFormat = "MMM d  HH:mm"
-            for event in plugLog.events.prefix(25) {
-                let when = df.string(from: event.at)
-                var bits = ["\(when)  \(event.kind == "plug" ? "▲ plug" : "▼ unplug")"]
-                if event.watts > 0 { bits.append("\(event.watts) W") }
-                if let pct = event.batteryPercent { bits.append("\(pct)%") }
-                if event.tier == 1 { bits.append("⚠︎ slow") }
-                addMonoItem(submenu, "  " + bits.joined(separator: "  ·  "))
-            }
-            if plugLog.events.count > 25 {
-                addMonoItem(submenu, "  + \(plugLog.events.count - 25) older")
-            }
-        }
-        historyMenuItem.submenu = submenu
     }
 
     @objc private func openBatterySettings() {
@@ -1331,7 +1468,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Pick the SF Symbol for charging vs battery state.
         let symbolName: String
-        if watts > 0 {
+        if watts > 0 && tier == Self.slowChargerTier {
+            symbolName = "exclamationmark.triangle.fill"
+        } else if watts > 0 {
             symbolName = "bolt.fill"
         } else {
             // battery.0..battery.100 in 25% increments.
@@ -1344,8 +1483,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Ampere") {
-            img.isTemplate = true
-            statusItem.button?.image = img
+            if watts > 0 && tier == Self.slowChargerTier {
+                let cfg = NSImage.SymbolConfiguration(paletteColors: [.systemOrange])
+                statusItem.button?.image = img.withSymbolConfiguration(cfg) ?? img
+            } else {
+                img.isTemplate = true
+                statusItem.button?.image = img
+            }
             statusItem.button?.imagePosition = .imageLeft
         }
     }
@@ -1868,132 +2012,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    // MARK: - Debug submenu (raw IOReg dump)
-
-    private func updateDebugMenu(adapter: [String: Any]?, asb: [String: Any]?) {
-        let submenu = NSMenu(title: "Debug")
-
-        // Curated, decoded summary first (the cherry-picked highlights).
-        addDecodedSummary(submenu, adapter: adapter, asb: asb)
-        submenu.addItem(NSMenuItem.separator())
-
-        // Then the raw dict dumps for everything else.
-        addDictItems(submenu, title: "AdapterDetails", dict: adapter)
-        submenu.addItem(NSMenuItem.separator())
-        addDictItems(submenu, title: "AppleSmartBattery", dict: asb)
-        submenu.addItem(NSMenuItem.separator())
-        submenu.addItem(withTitle: "Copy raw JSON to clipboard",
-                        action: #selector(copyDebugJSON),
-                        keyEquivalent: "")
-        debugMenuItem.submenu = submenu
-    }
-
-    private func addDecodedSummary(_ submenu: NSMenu,
-                                   adapter: [String: Any]?,
-                                   asb: [String: Any]?) {
-        let header = NSMenuItem(title: "Decoded summary", action: nil, keyEquivalent: "")
-        header.isEnabled = false
-        header.attributedTitle = NSAttributedString(
-            string: "Decoded summary",
-            attributes: [.font: NSFont.boldSystemFont(ofSize: NSFont.systemFontSize)]
-        )
-        submenu.addItem(header)
-
-        if let bd = asb?[Self.batteryDataKey] as? [String: Any] {
-            if let serial = bd[Self.serialKey] as? String, !serial.isEmpty {
-                addMonoItem(submenu, "  Battery serial: \(serial)")
-            }
-            if let mfg = bd[Self.mfgDateKey] {
-                addMonoItem(submenu, "  Manufacture date: \(decodeManufactureDate(mfg))")
-            }
-            if let cells = bd[Self.cellVoltageKey] as? [Int], !cells.isEmpty {
-                let voltsStr = cells.enumerated()
-                    .map { String(format: "C%d=%.3fV", $0.offset + 1, Double($0.element) / 1000.0) }
-                    .joined(separator: "  ")
-                addMonoItem(submenu, "  Per-cell: \(voltsStr)")
-                if let lo = cells.min(), let hi = cells.max() {
-                    addMonoItem(submenu, "  Imbalance: \(hi - lo) mV")
-                }
-            }
-        }
-
-        if let ports = asb?[Self.portControllerInfoKey] as? [[String: Any]] {
-            // Active port = one with nonzero PortControllerMaxPower.
-            if let active = ports.first(where: {
-                ($0[Self.portMaxPowerKey] as? Int ?? 0) > 0
-            }) {
-                if let fw = active[Self.portFwVersionKey] as? Int {
-                    let major = (fw >> 16) & 0xFFFF
-                    let minor = (fw >> 8) & 0xFF
-                    let patch = fw & 0xFF
-                    addMonoItem(submenu,
-                                "  Port controller FW: \(major).\(minor).\(patch) (0x\(String(fw, radix: 16)))")
-                }
-            }
-        }
-
-        if let asb,
-           let feds = asb[Self.fedDetailsKey] as? [[String: Any]],
-           let active = feds.first(where: { ($0[Self.fedExternalConnectedKey] as? Int) == 1 }) {
-            if let vid = active[Self.fedVendorIdKey] as? Int {
-                addMonoItem(submenu, String(format: "  Adapter VID: 0x%04X", vid))
-            }
-            if let pid = active[Self.fedProductIdKey] as? Int {
-                addMonoItem(submenu, String(format: "  Adapter PID: 0x%04X", pid))
-            }
-        }
-
-        if let adapter, let family = adapter[kIOPSPowerAdapterFamilyKey] as? UInt64 {
-            addMonoItem(submenu, String(format: "  FamilyCode: 0x%016llX", family))
-        }
-
-        // SMC sensors — only populated when the SMC service is reachable
-        // (i.e. when the app is NOT sandboxed; the Developer-ID build is).
-        if let smc = smcReader {
-            if let amp = smc.readInt16("B0AC") {
-                addMonoItem(submenu,
-                            String(format: "  Battery current (B0AC): %+d mA (%@)",
-                                   amp, amp >= 0 ? "charging" : "discharging"))
-            }
-            if let t = smc.readSP78("TB0T") {
-                addMonoItem(submenu, String(format: "  Battery temp (TB0T): %.2f°C", t))
-            }
-            if let t = smc.readSP78("Tp0T") {
-                addMonoItem(submenu, String(format: "  CPU prox temp (Tp0T): %.2f°C", t))
-            }
-            if let v = smc.readFlt("VP0R") {
-                addMonoItem(submenu, String(format: "  Wall voltage (VP0R): %.2f V", v))
-            }
-        } else {
-            addMonoItem(submenu, "  SMC: unavailable (sandboxed build, or no AppleSMC)")
-        }
-
-        if let bd = asb?[Self.batteryDataKey] as? [String: Any] {
-            if let chemId = bd["ChemID"] as? Int {
-                addMonoItem(submenu, "  Chemistry ID: \(chemId)")
-            }
-            if let algoId = bd["AlgoChemID"] as? Int, algoId != bd["ChemID"] as? Int {
-                addMonoItem(submenu, "  Algo Chem ID: \(algoId)")
-            }
-            if let qmax = bd["Qmax"] as? [Int], !qmax.isEmpty {
-                let cells = qmax.enumerated()
-                    .map { "C\($0.offset + 1)=\($0.element)" }
-                    .joined(separator: " ")
-                addMonoItem(submenu, "  Qmax (per cell): \(cells)")
-            }
-            if let dod = bd["PresentDOD"] as? [Int], !dod.isEmpty {
-                addMonoItem(submenu, "  Present DOD: " +
-                            dod.map { String($0) }.joined(separator: ", "))
-            }
-            if let dod0 = bd["DOD0"] as? [Int], !dod0.isEmpty {
-                addMonoItem(submenu, "  DOD₀: " +
-                            dod0.map { String($0) }.joined(separator: ", "))
-            }
-            if let passed = bd["PassedCharge"] as? Int {
-                addMonoItem(submenu, "  Passed charge: \(passed) mAh")
-            }
-        }
-    }
+    // MARK: - Debug window helpers
 
     // Apple packs ManufactureDate as a 16-bit value: bits 9-15 = year-1980,
     // bits 5-8 = month (1-12), bits 0-4 = day (1-31). Same format SmartBattery
@@ -2024,35 +2043,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                                 ofSize: NSFont.smallSystemFontSize, weight: .regular)]
         )
         submenu.addItem(item)
-    }
-
-    private func addDictItems(_ submenu: NSMenu, title: String, dict: [String: Any]?) {
-        let header = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-        header.isEnabled = false
-        header.attributedTitle = NSAttributedString(
-            string: title,
-            attributes: [.font: NSFont.boldSystemFont(ofSize: NSFont.systemFontSize)]
-        )
-        submenu.addItem(header)
-
-        guard let dict, !dict.isEmpty else {
-            let none = NSMenuItem(title: "  (no data)", action: nil, keyEquivalent: "")
-            none.isEnabled = false
-            submenu.addItem(none)
-            return
-        }
-        for key in dict.keys.sorted() {
-            let value = dict[key]!
-            let item = NSMenuItem(title: "  \(key): \(formatDebugValue(value))",
-                                  action: nil, keyEquivalent: "")
-            item.isEnabled = false
-            item.attributedTitle = NSAttributedString(
-                string: "  \(key): \(formatDebugValue(value))",
-                attributes: [.font: NSFont.monospacedSystemFont(
-                                    ofSize: NSFont.smallSystemFontSize, weight: .regular)]
-            )
-            submenu.addItem(item)
-        }
     }
 
     private func formatDebugValue(_ value: Any) -> String {
@@ -2256,31 +2246,25 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private struct PortInfo {
         let description: String          // "MagSafe 3" / "USB-C" / etc
         let className: String            // "AppleTCControllerType11" / "AppleTCControllerType2" / …
+        let portNum: Int?                // stable per-port index from IOReg ("AppleTCPort@N" / PortNum)
         let isActiveCharging: Bool
+    }
+
+    // Append a "(Port N)" disambiguator when the description doesn't already
+    // identify the port uniquely (e.g. several ports labeled just "USB-C").
+    private func portLabel(_ port: PortInfo, ports: [PortInfo]) -> String {
+        let duplicates = ports.filter { $0.description == port.description }.count > 1
+        guard duplicates, let n = port.portNum else { return port.description }
+        return "\(port.description) (Port \(n + 1))"
     }
 
     private func updatePortItem(ports: [PortInfo]) {
         if let active = ports.first(where: { $0.isActiveCharging }) {
-            portItem.title = "Connected via: \(active.description)"
+            portItem.title = "Connected via: \(portLabel(active, ports: ports))"
             portItem.isHidden = false
         } else {
             portItem.isHidden = true
         }
-    }
-
-    private func updatePortsMenu(ports: [PortInfo]) {
-        let submenu = NSMenu(title: "All ports")
-        if ports.isEmpty {
-            let item = NSMenuItem(title: "  (no ports detected)", action: nil, keyEquivalent: "")
-            item.isEnabled = false
-            submenu.addItem(item)
-        } else {
-            for port in ports {
-                let mark = port.isActiveCharging ? "  ⚡ " : "    "
-                addMonoItem(submenu, "\(mark)\(port.description)   [\(port.className)]")
-            }
-        }
-        portsMenuItem.submenu = submenu
     }
 
     // Walk IORegistry for any service exposing a PortTypeDescription property
@@ -2295,7 +2279,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         guard kr == KERN_SUCCESS else { return [] }
         defer { IOObjectRelease(iter) }
 
-        var ports: [(description: String, className: String)] = []
+        var ports: [(description: String, className: String, portNum: Int?)] = []
         while true {
             let svc = IOIteratorNext(iter)
             if svc == 0 { break }
@@ -2305,7 +2289,32 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             if let desc = descUnmanaged?.takeRetainedValue() as? String, !desc.isEmpty {
                 var clsBuf = [CChar](repeating: 0, count: 256)
                 IOObjectGetClass(svc, &clsBuf)
-                ports.append((desc, String(cString: clsBuf)))
+                let className = String(cString: clsBuf)
+                // The SD card slot also publishes PortTypeDescription, but it's
+                // not a charging port and would corrupt PortControllerInfo index
+                // alignment below. Drop any non-USB-C ports.
+                let lcDesc = desc.lowercased()
+                let lcCls = className.lowercased()
+                let isSDCard = lcDesc.contains("sd card") || lcDesc.contains("sdxc")
+                             || lcCls.contains("sdxc") || lcCls.contains("sdcard")
+                if !isSDCard {
+                    // Derive a stable per-port identifier. Prefer an explicit
+                    // PortNum property; fall back to the @N suffix from the
+                    // IORegistry entry name (e.g. "AppleTCPort@0").
+                    var portNum: Int? = (IORegistryEntryCreateCFProperty(
+                        svc, "PortNum" as CFString, kCFAllocatorDefault, 0)?
+                        .takeRetainedValue() as? Int)
+                    if portNum == nil {
+                        var nameBuf = [CChar](repeating: 0, count: 256)
+                        IORegistryEntryGetName(svc, &nameBuf)
+                        let entryName = String(cString: nameBuf)
+                        if let at = entryName.lastIndex(of: "@") {
+                            let suffix = String(entryName[entryName.index(after: at)...])
+                            portNum = Int(suffix, radix: 16) ?? Int(suffix)
+                        }
+                    }
+                    ports.append((desc, className, portNum))
+                }
             }
             IOObjectRelease(svc)
         }
@@ -2325,6 +2334,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return ports.enumerated().map { idx, p in
             PortInfo(description: p.description,
                      className: p.className,
+                     portNum: p.portNum,
                      isActiveCharging: idx == activeIndex)
         }
     }
