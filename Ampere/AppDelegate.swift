@@ -769,13 +769,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         UserDefaults.standard.string(forKey: "Ampere.menuBarTemplate")
     }
 
-    @objc dynamic private var electricityCostPerKwh: Double {
-        get { UserDefaults.standard.double(forKey: "Ampere.kwhCost") }
-        set { UserDefaults.standard.set(newValue, forKey: "Ampere.kwhCost") }
-    }
-    private var costItem: NSMenuItem!
-    private var setCostItem: NSMenuItem!
-
     // Sparkline (custom view embedded in an NSMenuItem) of last 60 wattage samples.
     private var sparklineItem: NSMenuItem!
     private var sparklineView: SparklineView!
@@ -873,11 +866,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                                         action: #selector(toggleShowPercentage),
                                         keyEquivalent: "")
         showPercentageItem.target = self
-        costItem = makeInfoItem(); costItem.isHidden = true
-        setCostItem = NSMenuItem(title: L("Set electricity cost…"),
-                                 action: #selector(promptForKwhCost),
-                                 keyEquivalent: "")
-        setCostItem.target = self
 
         sparklineView = SparklineView(frame: NSRect(x: 0, y: 0, width: 220, height: 28))
         sparklineItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
@@ -906,7 +894,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(NSMenuItem.separator())
         menu.addItem(todayItem)
         menu.addItem(lifetimeItem)
-        menu.addItem(costItem)
         menu.addItem(NSMenuItem.separator())
         menu.addItem(withTitle: L("Open Battery Settings…"),
                      action: #selector(openBatterySettings),
@@ -922,7 +909,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(adaptersMenuItem)
         menu.addItem(energyMenuItem)
         menu.addItem(showPercentageItem)
-        menu.addItem(setCostItem)
         menu.addItem(withTitle: L("Open Debug Window…"),
                      action: #selector(toggleDebugWindow),
                      keyEquivalent: "i")
@@ -1879,18 +1865,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             lifetimeItem.title = "Lifetime: collecting…"
         }
-
-        // Cost line, only if user has set a rate.
-        let rate = electricityCostPerKwh
-        if rate > 0 {
-            let todayCost = (todayWh / 1000.0) * rate
-            let weekCost = (weekWh / 1000.0) * rate
-            costItem.title = String(format: "Cost @ $%.3f/kWh: today $%.3f · 7-day $%.3f",
-                                    rate, todayCost, weekCost)
-            costItem.isHidden = false
-        } else {
-            costItem.isHidden = true
-        }
     }
 
     private func applyMenuBarTemplate(_ template: String,
@@ -1914,25 +1888,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             .replacingOccurrences(of: "${state}", with: state)
     }
 
-
-    @objc private func promptForKwhCost() {
-        let alert = NSAlert()
-        alert.messageText = "Electricity cost per kWh"
-        alert.informativeText = "Enter your local rate in dollars (e.g. 0.18). Leave blank to disable cost tracking."
-        alert.alertStyle = .informational
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 200, height: 24))
-        field.placeholderString = "0.18"
-        if electricityCostPerKwh > 0 {
-            field.stringValue = String(format: "%.3f", electricityCostPerKwh)
-        }
-        alert.accessoryView = field
-        alert.addButton(withTitle: "Save")
-        alert.addButton(withTitle: "Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        let entered = field.stringValue.trimmingCharacters(in: .whitespaces)
-        electricityCostPerKwh = Double(entered) ?? 0
-        refresh()
-    }
 
     private func todayString() -> String {
         let f = DateFormatter()
