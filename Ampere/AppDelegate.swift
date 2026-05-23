@@ -107,6 +107,11 @@ private final class SMCReader {
         return Int16(bitPattern: (UInt16(r.bytes[0]) << 8) | UInt16(r.bytes[1]))
     }
 
+    func readUInt8(_ key: String) -> UInt8? {
+        guard let r = read(key), r.bytes.count >= 1 else { return nil }
+        return r.bytes[0]
+    }
+
     /// Apple SP78 fixed-point: signed, 7 integer bits + 8 fraction bits, in 2 bytes.
     func readSP78(_ key: String) -> Double? {
         guard let r = read(key), r.bytes.count >= 2 else { return nil }
@@ -747,6 +752,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
             if let v = smc.readFlt("VP0R") {
                 lines.append(String(format: "  Wall voltage (VP0R): %.2f V", v))
+            }
+            // Per-port adapter power tier — the raw SMC byte that
+            // AppleSmartBatteryManager republishes as IOReg's AdapterPowerTier
+            // for the actively-charging port. SMC key shape: "D{N}pt".
+            // 1 = slow (PowerlogLite's only documented case), higher values
+            // are SMC-firmware-defined and undocumented at the OS layer.
+            var tierParts: [String] = []
+            for n in 0..<4 {
+                if let t = smc.readUInt8("D\(n)pt") {
+                    tierParts.append("D\(n)pt=\(t)")
+                }
+            }
+            if !tierParts.isEmpty {
+                lines.append("  Per-port power tier: " + tierParts.joined(separator: "  "))
             }
         } else {
             lines.append("  SMC: unavailable (sandboxed build, or no AppleSMC)")
