@@ -823,13 +823,23 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func postNotification(title: String, body: String, identifier: String) {
-        guard notificationsAuthorized else { return }
-        let content = UNMutableNotificationContent()
-        content.title = title
-        content.body = body
-        content.sound = .default
-        let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { settings in
+            let authorized: Bool
+            switch settings.authorizationStatus {
+            case .authorized, .provisional, .ephemeral: authorized = true
+            default: authorized = false
+            }
+            DispatchQueue.main.async { self.notificationsAuthorized = authorized }
+            guard authorized else { return }
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = body
+            content.sound = .default
+            let uniqueID = "\(identifier).\(Int(Date().timeIntervalSince1970))"
+            let request = UNNotificationRequest(identifier: uniqueID, content: content, trigger: nil)
+            center.add(request, withCompletionHandler: nil)
+        }
     }
 
     private func checkNotificationTriggers(adapter: [String: Any]?, battery: Battery?) {
@@ -965,19 +975,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Pick the SF Symbol for charging vs battery state.
         let symbolName: String
-        if watts > 0 && tier == Self.slowChargerTier {
-            symbolName = "exclamationmark.triangle.fill"
-        } else if watts > 0 {
+        if watts > 0 {
             symbolName = "powerplug.portrait.fill"
         } else {
-            // battery.0..battery.100 in 25% increments.
-            switch pct {
-            case ...10:  symbolName = "battery.0"
-            case ...30:  symbolName = "battery.25"
-            case ...60:  symbolName = "battery.50"
-            case ...85:  symbolName = "battery.75"
-            default:     symbolName = "battery.100"
-            }
+            symbolName = "powerplug.portrait"
         }
         if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Ampere") {
             if watts > 0 && tier == Self.slowChargerTier {
