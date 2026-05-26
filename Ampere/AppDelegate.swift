@@ -342,13 +342,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private static let slowChargerNotification = "com.apple.PerfPowerServices.slowChargerUpdatedNotification"
 
     private var statusItem: NSStatusItem!
-    private var adapterItem: NSMenuItem!
-    private var pdProfileItem: NSMenuItem!
-    private var slowChargerItem: NSMenuItem!     // really "charger speed" — repurposed
-    private var drainingItem: NSMenuItem!
-    private var obcPausedItem: NSMenuItem!
-    private var efficiencyItem: NSMenuItem!
-    private var cellImbalanceItem: NSMenuItem!
+    private var adapterRow: InfoRow!
+    private var pdProfileRow: InfoRow!
+    private var portRow: InfoRow!
+    private var usbDrawRow: InfoRow!
+    private var efficiencyRow: InfoRow!
+    private var emptyStateItem: NSMenuItem!
+    private var slowChargerBanner: Banner!
+    private var fastChargerBanner: Banner!
+    private var drainingBanner: Banner!
+    private var obcPausedBanner: Banner!
+    private var cellImbalanceBanner: Banner!
     private var refreshTimer: Timer?
     private var powerSourceRunLoopSource: CFRunLoopSource?
     private var slowChargerNotifyToken: Int32 = NOTIFY_TOKEN_INVALID
@@ -359,8 +363,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // Notifications: opt-in via menu, persisted in UserDefaults.
     private var previousSlowChargerState: Bool = false
     private var notificationsAuthorized = false
-    private var portItem: NSMenuItem!   // shows active charging port in main menu
-    private var usbDrawItem: NSMenuItem!
 
     // Power-user override: a printf-style template like "${watts}W ${volts}V"
     // set via `defaults write com.codebutler.Ampere Ampere.menuBarTemplate '...'`.
@@ -413,34 +415,40 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ aNotification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
 
-        adapterItem = makeInfoItem()
-        pdProfileItem = makeInfoItem()
-        // Single charger-speed row that always shows when an adapter is
-        // connected; colored/labeled by AdapterPowerTier.
-        slowChargerItem = makeInfoItem()
-        drainingItem = makeWarningItem("⚠︎ Drawing from battery — adapter underpowered")
-        obcPausedItem = makeInfoItem(); obcPausedItem.isHidden = true
-        obcPausedItem.title = L("Charging on hold (Optimized Battery Charging)")
-        efficiencyItem = makeInfoItem(); efficiencyItem.isHidden = true
-        cellImbalanceItem = makeWarningItem(L("⚠︎ Cell voltage imbalance detected"))
+        slowChargerBanner = makeBanner()
+        fastChargerBanner = makeBanner()
+        drainingBanner = makeBanner()
+        cellImbalanceBanner = makeBanner()
+        obcPausedBanner = makeBanner()
+
+        adapterRow = makeInfoRow()
+        pdProfileRow = makeInfoRow(); pdProfileRow.isHidden = true
+        portRow = makeInfoRow(); portRow.isHidden = true
+        usbDrawRow = makeInfoRow(); usbDrawRow.isHidden = true
+        efficiencyRow = makeInfoRow(); efficiencyRow.isHidden = true
+
+        emptyStateItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        emptyStateItem.isEnabled = false
+        emptyStateItem.view = EmptyStateView()
+        emptyStateItem.isHidden = true
+
         launchAtLoginItem = NSMenuItem(title: L("Launch at Login"),
                                        action: #selector(toggleLaunchAtLogin),
                                        keyEquivalent: "")
         launchAtLoginItem.target = self
-        portItem = makeInfoItem(); portItem.isHidden = true
-        usbDrawItem = makeInfoItem(); usbDrawItem.isHidden = true
 
         let menu = NSMenu()
-        menu.addItem(slowChargerItem)
-        menu.addItem(adapterItem)
-        menu.addItem(pdProfileItem)
-        menu.addItem(portItem)
-        menu.addItem(usbDrawItem)
-        menu.addItem(efficiencyItem)
-        menu.addItem(NSMenuItem.separator())
-        menu.addItem(drainingItem)
-        menu.addItem(cellImbalanceItem)
-        menu.addItem(obcPausedItem)
+        menu.addItem(slowChargerBanner.item)
+        menu.addItem(fastChargerBanner.item)
+        menu.addItem(drainingBanner.item)
+        menu.addItem(cellImbalanceBanner.item)
+        menu.addItem(obcPausedBanner.item)
+        menu.addItem(emptyStateItem)
+        menu.addItem(adapterRow.item)
+        menu.addItem(portRow.item)
+        menu.addItem(pdProfileRow.item)
+        menu.addItem(usbDrawRow.item)
+        menu.addItem(efficiencyRow.item)
         menu.addItem(NSMenuItem.separator())
         menu.addItem(launchAtLoginItem)
         menu.addItem(withTitle: L("About Ampere"),
@@ -518,6 +526,28 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         updateUsbDrawItem(battery: battery)
         updateDebugWindow(adapter: adapter, asb: asb, ports: ports)
         updateTooltip(adapter: adapter, battery: battery)
+        synchronizeMenuRowWidths()
+    }
+
+    // Custom NSMenuItem views drive their host menu's content width from
+    // their own frame size. Align every visible row to the widest one so
+    // right-aligned values stay flush right instead of drifting per row.
+    private func synchronizeMenuRowWidths() {
+        let rows: [InfoRow] = [adapterRow, pdProfileRow, portRow, usbDrawRow, efficiencyRow]
+        let banners: [Banner] = [slowChargerBanner, fastChargerBanner, drainingBanner,
+                                 cellImbalanceBanner, obcPausedBanner]
+        var maxW: CGFloat = 0
+        for row in rows where !row.isHidden { maxW = max(maxW, row.view.intrinsicContentSize.width) }
+        for banner in banners where !banner.isHidden {
+            maxW = max(maxW, banner.view.intrinsicContentSize.width)
+        }
+        guard maxW > 0 else { return }
+        for row in rows {
+            row.view.setFrameSize(NSSize(width: maxW, height: row.view.frame.height))
+        }
+        for banner in banners {
+            banner.view.setFrameSize(NSSize(width: maxW, height: banner.view.frame.height))
+        }
     }
 
     @objc private func toggleDebugWindow() {
@@ -996,17 +1026,23 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func updateAdapterItem(_ adapter: [String: Any]?) {
         guard let adapter, let watts = adapter[kIOPSPowerAdapterWattsKey] as? Int, watts > 0 else {
-            adapterItem.title = "Adapter: not connected"
+            adapterRow.isHidden = true
+            emptyStateItem.isHidden = false
             return
         }
+        emptyStateItem.isHidden = true
+        adapterRow.isHidden = false
         let voltageMv = adapter[Self.adapterVoltageKey] as? Int
         let currentMa = adapter[kIOPSPowerAdapterCurrentKey] as? Int
+        let value: String
         if let mv = voltageMv, let ma = currentMa, mv > 0, ma > 0 {
-            adapterItem.title = String(format: "Adapter: ⎓ %.2f V, %.2f A (%d W)",
-                                       Double(mv) / 1000.0, Double(ma) / 1000.0, watts)
+            value = String(format: "⎓ %.1f V, %.2f A (%d W)",
+                           Double(mv) / 1000.0, Double(ma) / 1000.0, watts)
         } else {
-            adapterItem.title = "Adapter: \(watts) W"
+            value = "\(watts) W"
         }
+        adapterRow.set(icon: "powerplug.fill", tint: .systemPurple,
+                       label: L("Drawing"), value: value)
     }
 
     private func updatePDProfileItem(_ adapter: [String: Any]?, _ asb: [String: Any]?) {
@@ -1015,10 +1051,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
               !menu.isEmpty,
               let activeIdx = adapter[Self.usbHvcIndexKey] as? Int,
               activeIdx >= 0, activeIdx < menu.count else {
-            pdProfileItem.isHidden = true
+            pdProfileRow.isHidden = true
             return
         }
-        pdProfileItem.isHidden = false
+        pdProfileRow.isHidden = false
 
         let profile = menu[activeIdx]
         let mv = profile[Self.pdMaxVoltageKey] as? Int ?? 0
@@ -1032,7 +1068,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }.max() ?? 0
 
         // PD spec revision from FedDetails (active port).
-        var specSuffix = ""
+        var label = L("USB-PD")
         if let asb,
            let fedDetails = asb[Self.fedDetailsKey] as? [[String: Any]],
            let active = fedDetails.first(where: { ($0[Self.fedExternalConnectedKey] as? Int) == 1 }),
@@ -1045,41 +1081,36 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             case 3: revString = "3.1 (EPR)"
             default: revString = "rev \(rev)"
             }
-            specSuffix = "USB-PD \(revString)"
+            label = "USB-PD \(revString)"
         }
 
-        pdProfileItem.title = String(
-            format: "%@: %.0f V / %.2f A, %d W max",
-            specSuffix,
-            Double(mv) / 1000.0, Double(ma) / 1000.0, maxWatts,
-        )
+        let value = String(format: "⎓ %.1f V, %.2f A (%d W max)",
+                           Double(mv) / 1000.0, Double(ma) / 1000.0, maxWatts)
+        pdProfileRow.set(icon: "bolt.fill", tint: .systemPurple, label: label, value: value)
     }
 
     private func updateSlowChargerItem(_ adapter: [String: Any]?) {
         let watts = adapter?[kIOPSPowerAdapterWattsKey] as? Int ?? 0
         let tier = adapter?[Self.adapterPowerTierKey] as? Int ?? 0
         guard watts > 0 else {
-            slowChargerItem.isHidden = true
+            slowChargerBanner.isHidden = true
+            fastChargerBanner.isHidden = true
             return
         }
-        slowChargerItem.isHidden = false
-
-        let label: String
-        let color: NSColor
         if tier == Self.slowChargerTier {
-            label = "⚠︎ Slow Charger"
-            color = .systemOrange
+            slowChargerBanner.set(tint: .systemOrange, icon: "speedometer",
+                                  title: L("Slow Charger"))
+            slowChargerBanner.isHidden = false
+            fastChargerBanner.isHidden = true
         } else if tier >= Self.fastChargerTier {
-            label = "⚡ Fast Charger"
-            color = .systemGreen
+            fastChargerBanner.set(tint: .systemGreen, icon: "bolt.fill",
+                                  title: L("Fast Charger"))
+            fastChargerBanner.isHidden = false
+            slowChargerBanner.isHidden = true
         } else {
-            // Tier 0/2 — normal speed, no special class.
-            label = "Charger speed: normal"
-            color = .labelColor
+            slowChargerBanner.isHidden = true
+            fastChargerBanner.isHidden = true
         }
-        slowChargerItem.attributedTitle = NSAttributedString(
-            string: label, attributes: [.foregroundColor: color]
-        )
     }
 
     // Adapter plugged in, but system has switched to battery to keep up with
@@ -1088,7 +1119,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private func updateDrainingItem(adapter: [String: Any]?, battery: Battery?) {
         let watts = adapter?[kIOPSPowerAdapterWattsKey] as? Int ?? 0
         let drawingFromBattery = battery?.providingSource == .battery && watts > 0
-        drainingItem.isHidden = !drawingFromBattery
+        if drawingFromBattery {
+            drainingBanner.set(tint: .systemRed, icon: "exclamationmark.triangle.fill",
+                               title: L("Drawing from battery — adapter underpowered"))
+            drainingBanner.isHidden = false
+        } else {
+            drainingBanner.isHidden = true
+        }
     }
 
     // OBC pauses charging at ~80% to extend long-term battery health. We can
@@ -1100,10 +1137,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
               !battery.isCharging,
               !battery.isCharged,
               (battery.capacityPercent ?? 100) < 100 else {
-            obcPausedItem.isHidden = true
+            obcPausedBanner.isHidden = true
             return
         }
-        obcPausedItem.isHidden = false
+        obcPausedBanner.set(tint: .systemBlue, icon: "pause.circle.fill",
+                            title: L("Charging on hold (Optimized Battery Charging)"))
+        obcPausedBanner.isHidden = false
     }
 
 
@@ -1115,16 +1154,33 @@ class AppDelegate: NSObject, NSApplicationDelegate {
               let pt = asb[Self.powerTelemetryKey] as? [String: Any],
               let inMw = pt[Self.systemPowerInKey] as? Int, inMw > 0,
               let lossMw = pt[Self.adapterLossKey] as? Int else {
-            efficiencyItem.isHidden = true
+            efficiencyRow.isHidden = true
             return
         }
         let efficiency = max(0.0, min(100.0,
             Double(inMw - lossMw) / Double(inMw) * 100.0))
-        efficiencyItem.title = String(format: "%.1f W in → %.1f W loss (%.1f%% efficiency)",
-                                      Double(inMw) / 1000.0,
-                                      Double(lossMw) / 1000.0,
-                                      efficiency)
-        efficiencyItem.isHidden = false
+        let efficiencyColor: NSColor =
+            efficiency >= 95 ? .systemGreen :
+            efficiency >= 85 ? .systemYellow : .systemOrange
+        let value = NSMutableAttributedString()
+        let baseAttrs: [NSAttributedString.Key: Any] = [
+            .font: InfoRowView.valueFont,
+            .foregroundColor: NSColor.secondaryLabelColor,
+        ]
+        value.append(NSAttributedString(
+            string: String(format: "%.1f W in → %.1f W loss (",
+                           Double(inMw) / 1000.0, Double(lossMw) / 1000.0),
+            attributes: baseAttrs))
+        value.append(NSAttributedString(
+            string: String(format: "%.1f%%", efficiency),
+            attributes: [
+                .font: InfoRowView.valueBoldFont,
+                .foregroundColor: efficiencyColor,
+            ]))
+        value.append(NSAttributedString(string: ")", attributes: baseAttrs))
+        efficiencyRow.set(icon: "chart.line.uptrend.xyaxis", tint: .systemGreen,
+                          label: L("Efficiency"), value: value)
+        efficiencyRow.isHidden = false
     }
 
 
@@ -1191,15 +1247,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
               let cells = bd[Self.cellVoltageKey] as? [Int],
               cells.count >= 2,
               let lo = cells.min(), let hi = cells.max() else {
-            cellImbalanceItem.isHidden = true
+            cellImbalanceBanner.isHidden = true
             return
         }
         let delta = hi - lo
         if delta >= Self.cellImbalanceWarnMv {
-            cellImbalanceItem.title = "⚠︎ Cell voltage imbalance: \(delta) mV (cells: \(cells.map { "\($0)" }.joined(separator: ", ")))"
-            cellImbalanceItem.isHidden = false
+            cellImbalanceBanner.set(
+                tint: .systemRed, icon: "exclamationmark.triangle.fill",
+                title: String(format: L("Cell voltage imbalance: %d mV"), delta))
+            cellImbalanceBanner.isHidden = false
         } else {
-            cellImbalanceItem.isHidden = true
+            cellImbalanceBanner.isHidden = true
         }
     }
 
@@ -1347,17 +1405,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Only relevant while on battery — that's when peripheral draw eats
         // your runtime. Hide otherwise to keep the menu tidy.
         guard battery?.providingSource == .battery else {
-            usbDrawItem.isHidden = true
+            usbDrawRow.isHidden = true
             return
         }
         let devs = enumerateBusPoweredUSB()
         let totalMa = devs.reduce(0) { $0 + $1.requestedMa }
         guard totalMa > 0 else {
-            usbDrawItem.isHidden = true
+            usbDrawRow.isHidden = true
             return
         }
-        usbDrawItem.title = "USB peripherals: \(devs.count) device\(devs.count == 1 ? "" : "s"), \(totalMa) mA requested"
-        usbDrawItem.isHidden = false
+        let value = "\(devs.count) device\(devs.count == 1 ? "" : "s"), \(totalMa) mA"
+        usbDrawRow.set(icon: "externaldrive.connected.to.line.below",
+                       tint: .systemGray, label: L("USB peripherals"), value: value)
+        usbDrawRow.isHidden = false
     }
 
     // MARK: - Port enumeration (USB-C vs MagSafe 3 vs … detection)
@@ -1379,10 +1439,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func updatePortItem(ports: [PortInfo]) {
         if let active = ports.first(where: { $0.isActiveCharging }) {
-            portItem.title = "Connected via: \(portLabel(active, ports: ports))"
-            portItem.isHidden = false
+            portRow.set(icon: "cable.connector", tint: .systemPurple,
+                        label: L("Connected via"), value: portLabel(active, ports: ports))
+            portRow.isHidden = false
         } else {
-            portItem.isHidden = true
+            portRow.isHidden = true
         }
     }
 
@@ -1558,83 +1619,302 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Helpers
 
+    // Read-only menu row: rounded icon tile + bold label on the left,
+    // right-aligned value on the right, with a hairline divider below.
+    // Disabled NSMenuItem so the menu doesn't draw a hover highlight.
     private final class InfoRowView: NSView {
+        private static let rowHeight: CGFloat = 32
         private static let horizontalPadding: CGFloat = 14
-        private static let rowHeight: CGFloat = 24
-        private static let topInset: CGFloat = 5
-        private let label = NSTextField(labelWithString: "")
-        private var titleObs: NSKeyValueObservation?
-        private var attrObs: NSKeyValueObservation?
+        private static let iconSize: CGFloat = 20
+        private static let iconGap: CGFloat = 10
+        private static let valueGap: CGFloat = 16
 
-        init(item: NSMenuItem) {
-            super.init(frame: NSRect(x: 0, y: 0, width: 240, height: Self.rowHeight))
+        private let iconBackground: NSView = {
+            let v = NSView()
+            v.wantsLayer = true
+            v.layer?.cornerRadius = 5
+            return v
+        }()
+        private let iconView: NSImageView = {
+            let v = NSImageView()
+            v.imageScaling = .scaleProportionallyUpOrDown
+            return v
+        }()
+        private let labelView: NSTextField = {
+            let f = NSTextField(labelWithString: "")
+            f.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+            f.textColor = .labelColor
+            f.lineBreakMode = .byTruncatingTail
+            return f
+        }()
+        static let valueFont = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular)
+        static let valueBoldFont = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
+
+        private let valueView: NSTextField = {
+            let f = NSTextField(labelWithString: "")
+            f.font = InfoRowView.valueFont
+            f.textColor = .secondaryLabelColor
+            f.alignment = .right
+            f.lineBreakMode = .byTruncatingTail
+            return f
+        }()
+        init() {
+            super.init(frame: NSRect(x: 0, y: 0, width: 360, height: Self.rowHeight))
             autoresizingMask = [.width]
-            addSubview(label)
-            label.font = NSFont.menuFont(ofSize: 0)
-            label.textColor = .labelColor
-            label.lineBreakMode = .byTruncatingTail
-            label.isBordered = false
-            label.drawsBackground = false
-            label.isEditable = false
-            label.isSelectable = false
-            label.autoresizingMask = [.width]
-            relayout()
+            addSubview(iconBackground)
+            addSubview(iconView)
+            addSubview(labelView)
+            addSubview(valueView)
+        }
 
-            let apply = { [weak self, weak item] in
-                guard let self, let item else { return }
-                if let attr = item.attributedTitle {
-                    self.label.attributedStringValue = attr
-                } else {
-                    self.label.stringValue = item.title
-                }
-                self.relayout()
-                self.invalidateIntrinsicContentSize()
-            }
-            apply()
-            titleObs = item.observe(\.title) { _, _ in apply() }
-            attrObs = item.observe(\.attributedTitle) { _, _ in apply() }
+        required init?(coder: NSCoder) { fatalError() }
+
+        func set(icon: String, tint: NSColor, label: String, value: NSAttributedString) {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+            let img = NSImage(systemSymbolName: icon, accessibilityDescription: nil)?
+                .withSymbolConfiguration(cfg)
+            iconView.image = img
+            iconView.contentTintColor = .white
+            iconBackground.layer?.backgroundColor = tint.withAlphaComponent(0.85).cgColor
+            labelView.stringValue = label
+            valueView.attributedStringValue = value
+            invalidateIntrinsicContentSize()
+            let size = intrinsicContentSize
+            setFrameSize(NSSize(width: size.width, height: size.height))
+            needsLayout = true
+        }
+
+        func set(icon: String, tint: NSColor, label: String, value: String) {
+            set(icon: icon, tint: tint, label: label,
+                value: NSAttributedString(string: value, attributes: [
+                    .font: Self.valueFont,
+                    .foregroundColor: NSColor.secondaryLabelColor,
+                ]))
+        }
+
+        private var labelWidth: CGFloat {
+            ceil(labelView.cell?.cellSize.width ?? labelView.intrinsicContentSize.width)
+        }
+        private var valueWidth: CGFloat {
+            ceil(valueView.cell?.cellSize.width ?? valueView.intrinsicContentSize.width)
+        }
+
+        override var intrinsicContentSize: NSSize {
+            let width = Self.horizontalPadding * 2 + Self.iconSize + Self.iconGap
+                + labelWidth + Self.valueGap + valueWidth
+            return NSSize(width: width, height: Self.rowHeight)
+        }
+
+        override func layout() {
+            super.layout()
+            let h = bounds.height
+            let iconY = (h - Self.iconSize) / 2
+            iconBackground.frame = NSRect(
+                x: Self.horizontalPadding, y: iconY,
+                width: Self.iconSize, height: Self.iconSize)
+            iconView.frame = iconBackground.frame.insetBy(dx: 3, dy: 3)
+
+            let labelX = Self.horizontalPadding + Self.iconSize + Self.iconGap
+            let valueW = valueWidth
+            let valueX = max(labelX + 40, bounds.width - Self.horizontalPadding - valueW)
+            let textH: CGFloat = 18
+            let textY = (h - textH) / 2
+            labelView.frame = NSRect(
+                x: labelX, y: textY,
+                width: max(0, valueX - labelX - Self.valueGap), height: textH)
+            valueView.frame = NSRect(
+                x: valueX, y: textY,
+                width: bounds.width - Self.horizontalPadding - valueX, height: textH)
+        }
+    }
+
+    // Alert banner shown above the info rows. Vertical accent stripe on the
+    // left, large rounded icon tile, bold tinted title, dimmer subtitle.
+    private final class BannerView: NSView {
+        private static let bannerHeight: CGFloat = 36
+        private static let horizontalPadding: CGFloat = 14
+        private static let iconSize: CGFloat = 20
+        private static let iconGap: CGFloat = 10
+
+        private let background: NSView = {
+            let v = NSView()
+            v.wantsLayer = true
+            return v
+        }()
+        private let iconBackground: NSView = {
+            let v = NSView()
+            v.wantsLayer = true
+            v.layer?.cornerRadius = 8
+            return v
+        }()
+        private let iconView: NSImageView = {
+            let v = NSImageView()
+            v.imageScaling = .scaleProportionallyUpOrDown
+            return v
+        }()
+        private let titleView: NSTextField = {
+            let f = NSTextField(labelWithString: "")
+            f.lineBreakMode = .byTruncatingTail
+            return f
+        }()
+
+        init() {
+            super.init(frame: NSRect(x: 0, y: 0, width: 360, height: Self.bannerHeight))
+            autoresizingMask = [.width]
+            addSubview(background)
+            addSubview(iconBackground)
+            addSubview(iconView)
+            addSubview(titleView)
+        }
+
+        required init?(coder: NSCoder) { fatalError() }
+
+        func set(tint: NSColor, icon: String, title: String) {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
+            iconView.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil)?
+                .withSymbolConfiguration(cfg)
+            iconView.contentTintColor = tint
+            iconBackground.layer?.backgroundColor = tint.withAlphaComponent(0.18).cgColor
+            background.layer?.backgroundColor = tint.withAlphaComponent(0.08).cgColor
+            titleView.attributedStringValue = NSAttributedString(
+                string: title,
+                attributes: [
+                    .font: NSFont.systemFont(ofSize: 13, weight: .bold),
+                    .foregroundColor: tint,
+                ])
+            invalidateIntrinsicContentSize()
+            let size = intrinsicContentSize
+            setFrameSize(NSSize(width: size.width, height: size.height))
+            needsLayout = true
+        }
+
+        private var titleWidth: CGFloat {
+            ceil(titleView.cell?.cellSize.width ?? titleView.intrinsicContentSize.width)
+        }
+
+        override var intrinsicContentSize: NSSize {
+            let w = Self.horizontalPadding * 2 + Self.iconSize + Self.iconGap + titleWidth
+            return NSSize(width: w, height: Self.bannerHeight)
+        }
+
+        override func layout() {
+            super.layout()
+            background.frame = bounds
+
+            let h = bounds.height
+            let iconY = (h - Self.iconSize) / 2
+            iconBackground.frame = NSRect(
+                x: Self.horizontalPadding, y: iconY,
+                width: Self.iconSize, height: Self.iconSize)
+            iconView.frame = iconBackground.frame.insetBy(dx: 3, dy: 3)
+
+            let textX = Self.horizontalPadding + Self.iconSize + Self.iconGap
+            let textW = max(0, bounds.width - textX - Self.horizontalPadding)
+            let titleH: CGFloat = 18
+            titleView.frame = NSRect(x: textX, y: (h - titleH) / 2,
+                                     width: textW, height: titleH)
+        }
+    }
+
+    // Empty-state row shown when no adapter is connected. Replaces the
+    // info-row stack so the menu isn't cluttered with "not connected" lines.
+    private final class EmptyStateView: NSView {
+        private static let height: CGFloat = 120
+        private let iconView: NSImageView = {
+            let v = NSImageView()
+            v.imageScaling = .scaleProportionallyUpOrDown
+            v.contentTintColor = .tertiaryLabelColor
+            let cfg = NSImage.SymbolConfiguration(pointSize: 36, weight: .light)
+            v.image = NSImage(systemSymbolName: "powerplug.portrait.slash", accessibilityDescription: nil)?
+                .withSymbolConfiguration(cfg)
+                ?? NSImage(systemSymbolName: "powerplug.portrait", accessibilityDescription: nil)?
+                .withSymbolConfiguration(cfg)
+            return v
+        }()
+        private let labelView: NSTextField = {
+            let f = NSTextField(labelWithString: L("No adapter connected"))
+            f.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+            f.textColor = .secondaryLabelColor
+            f.alignment = .center
+            return f
+        }()
+
+        init() {
+            super.init(frame: NSRect(x: 0, y: 0, width: 360, height: Self.height))
+            autoresizingMask = [.width]
+            addSubview(iconView)
+            addSubview(labelView)
         }
 
         required init?(coder: NSCoder) { fatalError() }
 
         override var intrinsicContentSize: NSSize {
-            let labelWidth = ceil(label.intrinsicContentSize.width)
-            return NSSize(width: labelWidth + Self.horizontalPadding * 2,
-                          height: Self.rowHeight)
+            NSSize(width: 360, height: Self.height)
         }
 
         override func layout() {
             super.layout()
-            relayout()
-        }
-
-        private func relayout() {
-            let labelHeight = Self.rowHeight - Self.topInset
-            label.frame = NSRect(x: Self.horizontalPadding,
-                                 y: 0,
-                                 width: max(0, bounds.width - Self.horizontalPadding * 2),
-                                 height: labelHeight)
+            let w = bounds.width
+            let h = bounds.height
+            let iconSize: CGFloat = 44
+            let labelH: CGFloat = 18
+            let gap: CGFloat = 10
+            let blockH = iconSize + gap + labelH
+            let topY = (h - blockH) / 2 + blockH
+            iconView.frame = NSRect(x: (w - iconSize) / 2, y: topY - iconSize,
+                                    width: iconSize, height: iconSize)
+            labelView.frame = NSRect(x: 0, y: topY - iconSize - gap - labelH,
+                                     width: w, height: labelH)
         }
     }
 
-    // Read-only menu rows. NSMenuItem with a custom view renders at full
-    // labelColor (no disabled-state dimming) and gets no hover highlight,
-    // since the menu lets the view dictate drawing. The view KVO-observes
-    // the item's title / attributedTitle so existing `item.title = …` and
-    // `item.attributedTitle = …` setters keep working unchanged.
-    private func makeInfoItem() -> NSMenuItem {
-        let item = NSMenuItem(title: "—", action: nil, keyEquivalent: "")
+    private struct InfoRow {
+        let item: NSMenuItem
+        let view: InfoRowView
+
+        var isHidden: Bool {
+            get { item.isHidden }
+            nonmutating set { item.isHidden = newValue }
+        }
+
+        func set(icon: String, tint: NSColor, label: String, value: String) {
+            view.set(icon: icon, tint: tint, label: label, value: value)
+        }
+
+        func set(icon: String, tint: NSColor, label: String, value: NSAttributedString) {
+            view.set(icon: icon, tint: tint, label: label, value: value)
+        }
+    }
+
+    private struct Banner {
+        let item: NSMenuItem
+        let view: BannerView
+
+        var isHidden: Bool {
+            get { item.isHidden }
+            nonmutating set { item.isHidden = newValue }
+        }
+
+        func set(tint: NSColor, icon: String, title: String) {
+            view.set(tint: tint, icon: icon, title: title)
+        }
+    }
+
+    private func makeInfoRow() -> InfoRow {
+        let view = InfoRowView()
+        let item = NSMenuItem(title: "", action: nil, keyEquivalent: "")
         item.isEnabled = false
-        item.view = InfoRowView(item: item)
-        return item
+        item.view = view
+        return InfoRow(item: item, view: view)
     }
 
-    private func makeWarningItem(_ title: String) -> NSMenuItem {
-        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+    private func makeBanner() -> Banner {
+        let view = BannerView()
+        let item = NSMenuItem(title: "", action: nil, keyEquivalent: "")
         item.isEnabled = false
         item.isHidden = true
-        item.view = InfoRowView(item: item)
-        return item
+        item.view = view
+        return Banner(item: item, view: view)
     }
 
     private func formatMinutes(_ minutes: Int) -> String {
