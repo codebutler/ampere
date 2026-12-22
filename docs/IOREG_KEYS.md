@@ -84,7 +84,7 @@ Array of per-port controller dicts. Many fields are statistics counters (Irq cou
 |---|---|---|---|
 | `PortControllerMaxPower` | Int | observed | Currently negotiated max power on this port, in mW. Nonzero = active. |
 | `PortControllerFwVersion` | Int | observed | Port controller firmware version, packed: `(major << 16) \| (minor << 8) \| patch`. |
-| `PortControllerEvtBuffer` | Data | observed | Raw byte log of USB-PD message activity. Bytes appear to be event codes; full decoding pending (see project task #49). |
+| `PortControllerEvtBuffer` | Data | observed | Raw byte log of USB-PD message activity. Bytes appear to be event codes; full decoding not yet mapped. |
 | `PortControllerPortPDO` | [Int] | observed | Power Data Objects advertised by the source (per USB-PD spec). Each is a packed 32-bit value. |
 | `PortControllerActiveContractRdo` | Int | observed | Active Request Data Object (packed). |
 | `PortControllerNPDOs` | Int | observed | Number of PDOs in the list. |

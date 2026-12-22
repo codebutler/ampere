@@ -5,9 +5,9 @@
     <!--
         Ampere ships as a Developer-ID-signed app, not a Mac App Store app.
         We intentionally do NOT enable com.apple.security.app-sandbox so the
-        app can read per-process energy via proc_pid_rusage, open AppleSMC for
-        instant battery amperage, and shell out to pmset (via admin prompt)
-        for the Low Power Mode toggle. See docs/RE_NOTES.md for the rationale.
+        app can open AppleSMC for instantaneous battery / per-port SMC power-tier
+        readings and expose direct AppleScript / Shortcuts integration without an
+        IPC helper. See docs/RE_NOTES.md for background.
 
         Hardened Runtime stays on (ENABLE_HARDENED_RUNTIME = YES in pbxproj).
         That's what notarization requires; sandbox is independent.

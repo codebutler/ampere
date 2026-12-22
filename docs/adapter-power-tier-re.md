@@ -1,9 +1,8 @@
-# Apple Silicon `AdapterPowerTier` — RE handoff
+# Apple Silicon `AdapterPowerTier` — Reverse-Engineering Notes
 
 A self-contained writeup of everything reverse-engineered about the
 `AdapterPowerTier` IOReg property on Apple Silicon Macs, what's known
-vs. unknown, and the menu of next steps. Written so an agent with zero
-prior context can pick it up.
+vs. unknown, and open follow-up paths.
 
 ---
 
@@ -32,10 +31,9 @@ The practical path forward is **empirical**: read the per-port SMC
 bytes directly across many adapter types and conditions, build a
 real-world tier-value → meaning table.
 
-Ampere (the macOS menu-bar app this work was done for, repo at
-`/Users/eric/Sources/ampere`) already has the SMC reader code and
-shows `D0pt..D3pt` in its Debug window. Wiring a per-event logger is
-the next concrete step.
+Ampere already has the SMC reader code and shows `D0pt..D3pt` in its
+Debug window. Wiring a per-event logger is a straightforward next step
+for gathering empirical multi-charger data.
 
 ---
 
@@ -44,8 +42,8 @@ the next concrete step.
 - Machine: `Mac16,6` (modern Apple Silicon, ARM64e)
 - OS: macOS 26.4, build 25E246
 - Kernel collection: `/private/var/db/KernelExtensionManagement/KernelCollections/BootKernelCollection.kc` (arm64e). Note the file at `/System/Library/KernelCollections/BootKernelExtensions.kc` is *x86_64* (a stub) — easy gotcha.
-- Tools used: Ghidra 12.1 (Homebrew `/opt/homebrew/Cellar/ghidra/12.1`), `ipsw` (Homebrew, Go binary), standard macOS dev tools (otool, lipo, nm, strings, xxd, file).
-- Ghidra project: `~/ghidra-tier-proj` with sub-programs `plo` (PowerlogLiteOperators), `plh` (PowerlogHelperdOperators), `sbm` (AppleSmartBatteryManager kext).
+- Tools used: Ghidra 12.1 (`brew install --cask ghidra`), `ipsw` (`brew install blacktop/tap/ipsw`), standard macOS dev tools (`otool`, `lipo`, `nm`, `strings`, `xxd`, `file`).
+- Analyzed binaries in Ghidra: `PowerlogLiteOperators`, `PowerlogHelperdOperators`, and `AppleSmartBatteryManager.kext`.
 
 ---
 
@@ -127,8 +125,8 @@ the next concrete step.
 # KernelCollections is x86_64-only on this Mac — wrong arch).
 KC=/private/var/db/KernelExtensionManagement/KernelCollections/BootKernelCollection.kc
 ipsw kernel extract "$KC" com.apple.driver.AppleSmartBatteryManager \
-  --imports -o /tmp/claude/kexts
-# Verify arm64e: file /tmp/claude/kexts/com.apple.driver.AppleSmartBatteryManager
+  --imports -o /tmp/re/kexts
+# Verify arm64e: file /tmp/re/kexts/com.apple.driver.AppleSmartBatteryManager
 ```
 
 Function of interest: `AppleSmartBattery::copySMCAdapterInfo(uint8_t)`. Address in our build was `0xfffffe0009ac1eec` (will shift between OS versions). String it references inside: `"Port:%d power tier: %d"` and `"Failed to read power tier (%#x)=%s"`. The SMC-key construction `iVar3 + 0x44307074` is the decisive line — that's how we proved the key is `D{N}pt`.
@@ -142,7 +140,7 @@ The framework lives only in the dyld shared cache. Extract with ipsw:
 ```bash
 DSC=/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_arm64e
 ipsw dyld extract "$DSC" PowerlogLiteOperators \
-  --objc --slide --stubs -o /tmp/claude/dsc
+  --objc --slide --stubs -o /tmp/re/dsc
 ```
 
 Key functions (addresses from our build, will shift per OS version):
@@ -172,26 +170,16 @@ The decisive disassembly inside `slowChargerIsDebounced`:
 
 `PowerlogHelperdOperators` is a clone of `PowerlogLiteOperators` (same symbols, equivalent code at addresses around `0x262...`). Same logic, no different comparisons. `PowerlogCore` has the literal string `"AdapterPowerTier"` only as a CFString constant shared with the others — no comparison logic of its own.
 
-### 3. Ghidra automation (already wired up)
+### 3. Ghidra headless automation tips
 
-In `/tmp/claude/`:
+Useful Ghidra headless invocation pattern for scripting `PowerlogLiteOperators` and `AppleSmartBatteryManager`:
 
-- `DumpTier.java` — finds functions whose name matches `*adapterpowertier*` / `*slowcharger*` / `*chargertier*` (case-insensitive) and decompiles them. Output: `/tmp/claude/decomp.txt`.
-- `DisasmFn.java` — dumps instruction listings around xrefs to specific symbols.
-- `DumpAddr.java` — pretty-prints bytes + label + nearby CFNumber-shaped objects at given addresses.
-- `DumpRegion.java` — interprets a memory region as repeated 24-byte CFNumber structs (`isa, meta, val`); useful for hunting constant pools.
-- `DumpKext.java` — same as DumpTier but anchored on string literals (since kexts are stripped of symbols).
-- `AllCallers.java` — finds every caller of a given function and dumps surrounding asm.
-
-Invocation pattern:
 ```bash
 HEADLESS=/opt/homebrew/Cellar/ghidra/12.1/libexec/support/analyzeHeadless
 $HEADLESS ~/ghidra-tier-proj plo \
   -process PowerlogLiteOperators -noanalysis \
-  -postScript DumpTier.java -scriptPath /tmp/claude
-# multi-line script output goes through Ghidra's logger, not stdout. Read:
-grep "DumpTier.java>" ~/Library/ghidra/ghidra_12.1_PUBLIC/application.log
-# (or write directly to a file from inside the script — see existing scripts)
+  -postScript DumpTier.java -scriptPath /tmp/re
+# Multi-line script output goes through Ghidra's logger, not stdout.
 ```
 
 Ghidra 12 dropped Jython; use Java scripts (`.java`) or PyGhidra (`pyghidraRun -H ...`). Plain `.py` files require the `#@runtime PyGhidra` annotation AND launching via pyghidraRun.
@@ -268,24 +256,17 @@ Keys we identified via Apple's binaries that Asahi has not documented:
 
 ---
 
-## Current state of Ampere code (the consumer of this RE)
+## How Ampere consumes this
 
-Repo: `/Users/eric/Sources/ampere`. Single-file Swift app: `Ampere/AppDelegate.swift`. Built via `xcodebuild -project Ampere.xcodeproj -scheme Ampere -configuration Debug build` (sandbox-disabled, writes to `~/Library/Developer/Xcode/DerivedData/Ampere-*`).
+Single-file Swift app: `Ampere/AppDelegate.swift`. Built via `xcodebuild -project Ampere.xcodeproj -scheme Ampere -configuration Debug build` (sandbox-disabled).
 
-Tier-related code already present:
+Tier-related code in Ampere:
 
-- `SMCReader` class (line ~30–125) is a public-API IOConnect interface to AppleSMC. Reads keys via `SMCParamStruct` (reverse-engineered shape, public knowledge). Methods: `read(key) -> (bytes, type)`, `readInt16`, `readUInt8`, `readSP78`, `readFlt`.
-- The Debug window's "Debug" tab summary block (in `decodedSummaryText`) now reads `D0pt` through `D3pt` via `smc.readUInt8("D\(n)pt")` and shows them as `Per-port power tier: D0pt=X  D1pt=Y  …`.
-- `updateSlowChargerItem` (in AppDelegate) implements a tri-state row:
-  - `tier == 1` → orange `⚠︎ Slow Charger`
-  - `tier ≥ 3`  → green `⚡ Fast Charger` (**SPECULATIVE — no Apple binary supports this**)
-  - else → plain `Charger speed: normal`
-- The `tier ≥ 3 = Fast` branch is **the only piece of tier logic in Ampere that isn't grounded in RE.** It was a heuristic guess and should be removed (or relabeled) once empirical data tells us what tier values actually appear.
-- Constants in the file: `slowChargerTier = 1` (proven), `fastChargerTier = 3` (guess).
-- Most recent commit: `46d17b6 Surface per-port SMC power-tier reads in the Debug window`.
-- Branch `main` was pushed to origin earlier in the session (commit `e705ee7` was the last push before the RE work). `46d17b6` is local-only.
+- `SMCReader` (top of `AppDelegate.swift`) is an IOConnect interface to `AppleSMC`. Reads keys via `SMCParam` (`read(key) -> (bytes, type)`, `readInt16`, `readUInt8`, `readSP78`, `readFlt`).
+- The Debug window's **Debug** tab summary reads `D0pt` through `D3pt` via `smc.readUInt8("D\(n)pt")` and displays `Per-port power tier: D0pt=X  D1pt=Y  …`.
+- `updateSlowChargerItem` maps `tier == 1` → orange `Slow Charger` banner (proven from `PowerlogLiteOperators`) and `tier >= 3` → green `Fast Charger` banner (**heuristic — no Apple binary checks for tier ≥ 3**; subject to refinement once empirical multi-charger data is collected).
 
-Caveat: `SMCReader.init?()` returns nil when sandboxed (the IOServiceOpen of `AppleSMC` is gated). Ampere is built without entitlements / sandbox in Debug, so reads succeed.
+Caveat: `SMCReader.init?()` returns `nil` when App-sandboxed (`IOServiceOpen` on `AppleSMC` is gated). Ampere ships unsandboxed with Hardened Runtime enabled so SMC reads succeed.
 
 ---
 
@@ -331,7 +312,7 @@ This is where the ROI is highest. Two days of plug-testing yields a real-world t
    ```dtrace
    fbt:com.apple.driver.AppleSmartBatteryManager:_smcReadKey:entry { … }
    ```
-6. **Full Ghidra disasm of `AppleSMC.kext`.** We extracted it (`/tmp/claude/kexts/com.apple.driver.AppleSMC`) and confirmed it has the relevant error strings, but didn't import into Ghidra. If `AppleSMC` synthesizes `D{N}pt` from other reads (rather than passing through to the SMC bus 1:1), the tier classification might be partly *in the kernel*. Worth disassembling its smcReadKey implementation.
+6. **Full Ghidra disasm of `AppleSMC.kext`.** We extracted `com.apple.driver.AppleSMC` and confirmed it has the relevant error strings, but haven't fully analyzed it in Ghidra yet. If `AppleSMC` synthesizes `D{N}pt` from other reads (rather than passing through to the SMC bus 1:1), the tier classification might be partly *in the kernel*. Worth disassembling its `smcReadKey` implementation.
 7. **`ioreg -k AdapterPowerTier -l -w0` snapshots.** Across different chargers, capture the full adapter property dict and diff. May reveal co-varying properties that hint at what drives the tier.
 
 ### Tier 3 — firmware-level RE (week+)
@@ -357,21 +338,6 @@ This is where the ROI is highest. Two days of plug-testing yields a real-world t
 
 ---
 
-## Pointers to working artifacts on this machine (paths/addresses preserved for the next agent)
+## Summary
 
-- Ghidra Java scripts: `/tmp/claude/{DumpTier,DisasmFn,DumpAddr,DumpRegion,DumpKext,AllCallers}.java`
-- Ghidra project (preloaded with the three relevant analyzed binaries): `~/ghidra-tier-proj`
-- Extracted Powerlog* frameworks: `/tmp/claude/dsc/`
-- Extracted AppleSMC + AppleSmartBatteryManager kexts: `/tmp/claude/kexts/`
-- Extracted firmware blobs (every one we tried, all confirmed not to contain `D{N}pt`): `/tmp/claude/fw/`
-- Ghidra log capture of decompiled functions: `/tmp/claude/decomp.txt`, `/tmp/claude/disasm.txt`
-- Asahi macsmc-power driver source (for reference): `/tmp/claude/macsmc_power.c`
-- Restore-staged Apple firmware tree (read-only system path): `/System/Volumes/Preboot/20CAB0E0-CACD-448F-BE8B-625C98189E00/restore-staged/Firmware/`
-- arm64 kernel collection: `/private/var/db/KernelExtensionManagement/KernelCollections/BootKernelCollection.kc`
-- Ampere repo with the consumer code: `/Users/eric/Sources/ampere`
-
----
-
-## One paragraph for a colleague who just asks "what's the deal"
-
-macOS reads a per-port byte from the SoC's SMC at key `D{N}pt` and republishes it in IORegistry as `AdapterPowerTier`. Apple's own userspace code only does one check on that byte — it shows "Slow Charger" if and only if the byte equals 1. The classification logic — what makes the SMC return 1 for a slow brick vs 2 for a normal one vs other values for higher classes — lives in the SoC's SMC subsystem and on Apple Silicon doesn't ship as a disassemblable artifact; it appears to be in mask ROM or silicon. We've proven the chain by static RE of the kernel kext (`AppleSmartBatteryManager::copySMCAdapterInfo`) and the userspace consumer (`-[PLBatteryAgent slowChargerIsDebounced]`); the Ampere menu-bar app now reads `D0pt..D3pt` directly via the SMC to expose values that aren't otherwise visible. The realistic next step is multi-charger empirical observation — there's no shortcut to the firmware.
+macOS reads a per-port byte from the SoC's SMC at key `D{N}pt` and republishes it in IORegistry as `AdapterPowerTier`. Apple's own userspace code only does one check on that byte — it shows "Slow Charger" if and only if the byte equals 1. The classification logic — what makes the SMC return 1 for a slow brick vs 2 for a normal one vs other values for higher classes — lives in the SoC's SMC subsystem and on Apple Silicon doesn't ship as a disassemblable artifact; it appears to be in mask ROM or silicon. We've proven the chain by static RE of the kernel kext (`AppleSmartBatteryManager::copySMCAdapterInfo`) and the userspace consumer (`-[PLBatteryAgent slowChargerIsDebounced]`); Ampere reads `D0pt..D3pt` directly via the SMC to expose values that aren't otherwise visible. The realistic next step is multi-charger empirical observation — there's no shortcut to the firmware.

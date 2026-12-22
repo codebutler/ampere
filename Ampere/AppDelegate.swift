@@ -1129,8 +1129,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     // OBC pauses charging at ~80% to extend long-term battery health. We can
-    // detect the "currently paused" state from public IOPS, but the predicted
-    // resume time isn't exposed publicly (see task #47 / RE task #56).
+    // detect the "currently paused" state from public IOPS, though the
+    // predicted resume time isn't exposed publicly.
     private func updateOBCPausedItem(adapter: [String: Any]?, battery: Battery?) {
         guard let battery,
               battery.providingSource == .ac,

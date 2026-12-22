@@ -60,7 +60,7 @@ After stapling, ship the stapled .app.
 
 ```bash
 xcrun notarytool store-credentials "AmpereNotary" \
-  --apple-id you@codebutler.com \
+  --apple-id you@example.com \
   --team-id YOUR_TEAM_ID \
   --password "<app-specific password from appleid.apple.com>"
 ```
@@ -89,7 +89,7 @@ Add the public key to your app's Info.plist:
 
 ```
 INFOPLIST_KEY_SUPublicEDKey = "<the public key from generate_keys>"
-INFOPLIST_KEY_SUFeedURL = "https://github.com/codebutler/Ampere/releases/latest/download/appcast.xml"
+INFOPLIST_KEY_SUFeedURL = "https://github.com/codebutler/ampere/releases/latest/download/appcast.xml"
 ```
 
 ### Wire it into the app
@@ -132,10 +132,10 @@ cask "ampere" do
   version "0.3.0"
   sha256 "<paste sha256 of the .zip here>"
 
-  url "https://github.com/codebutler/Ampere/releases/download/v#{version}/Ampere-#{version}.zip"
+  url "https://github.com/codebutler/ampere/releases/download/v#{version}/Ampere-#{version}.zip"
   name "Ampere"
   desc "Menu bar app showing wattage, charger info, and battery diagnostics"
-  homepage "https://github.com/codebutler/Ampere"
+  homepage "https://github.com/codebutler/ampere"
 
   livecheck do
     url :url
@@ -145,7 +145,6 @@ cask "ampere" do
   app "Ampere.app"
 
   zap trash: [
-    "~/Library/Containers/com.codebutler.Ampere",
     "~/Library/Preferences/com.codebutler.Ampere.plist",
   ]
 end
@@ -176,6 +175,5 @@ If you want App Store distribution instead of Developer ID:
 - Change signing cert to "Apple Distribution".
 - Remove Sparkle (App Store handles updates).
 - Submit via `xcrun altool` / Xcode → Archive → Distribute App → App Store Connect.
-- The privileged-helper-based features (Low Power Mode toggle, etc.) require additional review and aren't worth it for a free utility.
 
-For Ampere I'd recommend **Developer ID + Sparkle + Homebrew cask** — App Store sandboxing rules are stricter and would block several features (custom hooks, possible IOReg access edge cases). The current sandbox configuration is App Store-compatible if you ever want to add it later.
+For Ampere I'd recommend **Developer ID + Sparkle + Homebrew cask** — App Store sandboxing blocks direct `AppleSMC` access. If you ever want a sandboxed App Store build, add `com.apple.security.app-sandbox` back to `Ampere/Ampere.entitlements` and SMC reads will degrade gracefully.

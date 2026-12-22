@@ -85,13 +85,10 @@ All readings reproducible on macOS 26.x. Tools used:
 - `ioreg -c AppleSmartBattery -r -d 1` for live observation of the published dictionary.
 - `notify_get_state / notify_register_dispatch` from `<notify.h>` for the Darwin notification side.
 
-## Other RE leads pending
+## Open RE questions
 
-See the project's task list for the longer queue:
+Areas not yet mapped in detail:
 - Battery condition string ("Normal" / "Service Recommended") source
 - OBC resume-time prediction source
-- LPM toggle API
 - USB-C cable e-marker data location
 - Apple UVDM message decoding
-- Sandbox SMC access surface
-- Apps using significant energy data source
